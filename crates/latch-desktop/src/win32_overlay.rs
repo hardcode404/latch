@@ -200,7 +200,7 @@ mod imp {
         1
     }
 
-    /// Native Win32 browser foreground handoff replacing PowerShell `Add-Type` C# in Electron.
+    /// Native Win32 browser foreground handoff.
     pub fn focus_browser_window(browser_process: &str, tab_title: &str, platform: &str) -> bool {
         let mut state = EnumState {
             target_proc: browser_process.trim().to_ascii_lowercase(),

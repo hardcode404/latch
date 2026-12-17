@@ -23,7 +23,7 @@ scrypt = { version = "0.12", default-features = false }
 wry = "0.58"
 tao = "0.38"
 tray-icon = { version = "0.28", default-features = false }
-rfd = { version = "0.18", default-features = false }
+rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
 arboard = "3"
 base64 = "0.23"
 getrandom = "0.3"

@@ -19,7 +19,7 @@ pub use latch_protocol::{ParentControlMsg, ServerControlMsg};
 use crate::sandbox::{prune_trash_dir, unix_ms, TRASH_MAX_AGE_MS, TRASH_MAX_BYTES};
 use crate::state::McpState;
 
-/// Parsed CLI configuration mirroring `secure-folder-mcp/server.js`.
+/// Parsed CLI configuration for the Latch MCP server.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpServerConfig {
     pub root_dir: Option<String>,

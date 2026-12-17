@@ -6,7 +6,7 @@ const WORKER_PROTOCOL_VERSION = 15;
 importScripts('notifier-state.js');
 const ACTIVE_POLL_INTERVAL_MS = 2000;
 const KEEPALIVE_ALARM_NAME = 'latch-poll-chat-tabs';
-const SESSION_TOASTS_KEY = 'vbActiveToasts';
+const SESSION_TOASTS_KEY = 'latchActiveToasts';
 const SUPPORTED_CHAT_URL_PATTERNS = [
   'https://gemini.google.com/*',
   'https://claude.ai/*',
@@ -15,18 +15,10 @@ const SUPPORTED_CHAT_URL_PATTERNS = [
 ];
 
 const VALID_PRESETS = ['marimba', 'cadence', 'kalimba', 'ripple', 'bowl'];
-const LEGACY_PRESET_MAP = {
-  antigravity: 'marimba',
-  soft: 'marimba',
-  resolve: 'cadence',
-  pulse: 'kalimba',
-  chime: 'bowl'
-};
 
 function normalizePreset(raw, fallback = 'marimba') {
   const key = String(raw || '').trim().toLowerCase();
-  const mapped = LEGACY_PRESET_MAP[key] || key;
-  return VALID_PRESETS.includes(mapped) ? mapped : fallback;
+  return VALID_PRESETS.includes(key) ? key : fallback;
 }
 
 const DEFAULT_SETTINGS = {
@@ -588,7 +580,7 @@ async function sendToLatchDesktop({ eventId, kind, platform, title, message, set
       await persistActiveTabToasts();
       listenForLatchToastClick(data.id, target);
     }
-    if (data.rendered !== true) diagnostic('desktop-ack-legacy', target && target.tabId);
+    if (data.rendered !== true) diagnostic('desktop-ack-basic', target && target.tabId);
     if (data.soundStatus === 'failed') {
       diagnostic('desktop-sound-failed', target && target.tabId);
       if (!(await playFallbackChime(settings, kind, activePreset))) diagnostic('sound-failed', target && target.tabId);
@@ -799,12 +791,12 @@ chrome.runtime.onInstalled.addListener(async () => {
     if (existing[k] === undefined) patch[k] = v;
   }
   if (existing.soundPreset !== undefined) {
-    const migrated = normalizePreset(existing.soundPreset, 'marimba');
-    if (migrated !== existing.soundPreset) patch.soundPreset = migrated;
+    const normalized = normalizePreset(existing.soundPreset, 'marimba');
+    if (normalized !== existing.soundPreset) patch.soundPreset = normalized;
   }
   if (existing.doneSoundPreset !== undefined) {
-    const migrated = normalizePreset(existing.doneSoundPreset, 'cadence');
-    if (migrated !== existing.doneSoundPreset) patch.doneSoundPreset = migrated;
+    const normalized = normalizePreset(existing.doneSoundPreset, 'cadence');
+    if (normalized !== existing.doneSoundPreset) patch.doneSoundPreset = normalized;
   }
   if (Object.keys(patch).length > 0) {
     await chrome.storage.local.set(patch);

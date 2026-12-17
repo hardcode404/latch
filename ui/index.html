@@ -447,19 +447,19 @@
               <div id="conversationsList" class="list-stack"></div>
             </div>
 
-            <!-- Optional Legacy Unassigned File History (collapsible, kept tidy) -->
-            <div id="legacyHistoryBlock" class="legacy-block hidden">
+            <!-- Unassigned File Activity (collapsible, kept tidy) -->
+            <div id="fileActivityBlock" class="activity-block hidden">
               <div class="section-heading">
                 <div class="inline-row">
-                  <strong>Legacy File Activity</strong>
-                  <span id="legacyHistoryCount" class="count-pill">0</span>
+                  <strong>Unassigned File Activity</strong>
+                  <span id="fileActivityCount" class="count-pill">0</span>
                 </div>
                 <div class="inline-row">
-                  <button id="btnToggleLegacyHistory" class="btn btn-ghost btn-xs">Show</button>
+                  <button id="btnToggleFileActivity" class="btn btn-ghost btn-xs">Show</button>
                   <button id="btnClearHistory" class="btn btn-danger-outline btn-xs">Clear</button>
                 </div>
               </div>
-              <div id="legacyHistoryList" class="table-card hidden"></div>
+              <div id="fileActivityList" class="table-card hidden"></div>
             </div>
           </section>
 
@@ -555,7 +555,7 @@
     <!-- Right Preview Resize Handle -->
     <div id="rightResizer" class="resize-handle" title="Drag to resize preview panel (double-click to reset)"></div>
 
-    <!-- RIGHT SIDEBAR (Docked Antigravity-Style Markdown / Conversation / Diff Preview — Toggleable) -->
+    <!-- RIGHT SIDEBAR (Docked Markdown / Conversation / Diff Preview — Toggleable) -->
     <aside id="rightSidebar" class="sidebar-right">
       <div class="right-header">
         <div class="right-head-info">
@@ -775,7 +775,7 @@
     </div>
   </div>
 
-  <!-- Modal: Global Settings (Antigravity Flat Grouped Style) -->
+  <!-- Modal: Global Settings -->
   <div id="settingsModal" class="modal-backdrop hidden">
     <div class="modal-card modal-wide">
       <div class="modal-header">
@@ -824,7 +824,7 @@
             <div class="ag-row">
               <div>
                 <div class="ag-label">Appearance Theme</div>
-                <div class="ag-sub">Switch between Antigravity Night Mode, Day Mode, or System</div>
+                <div class="ag-sub">Switch between Night Mode, Day Mode, or System</div>
               </div>
               <select id="setTheme" class="select-input" style="width: 200px;">
                 <option value="dark">Night Mode (Dark)</option>

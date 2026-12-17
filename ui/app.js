@@ -29,7 +29,7 @@ const state = {
   convSearch: '',
   archiveSearch: '',
   dismissedEmptyNotice: false,
-  showLegacyHistory: false,
+  showFileActivity: false,
   connExpanded: false,
   endpointRevealed: false,
   showToken: false,
@@ -1293,17 +1293,17 @@ function renderConversationsTab(inst) {
     convContainer.appendChild(card);
   }
 
-  // Optional Legacy File History (collapsible, unobtrusive)
-  const legacyBlock = el('legacyHistoryBlock');
+  // Unassigned File Activity (collapsible, unobtrusive)
+  const activityBlock = el('fileActivityBlock');
   const hist = Array.isArray(inst.history) ? inst.history : [];
   if (hist.length > 0) {
-    legacyBlock.classList.remove('hidden');
-    el('legacyHistoryCount').textContent = String(hist.length);
-    el('btnToggleLegacyHistory').textContent = state.showLegacyHistory ? 'Hide' : 'Show';
-    const legacyList = el('legacyHistoryList');
-    legacyList.classList.toggle('hidden', !state.showLegacyHistory);
-    if (state.showLegacyHistory) {
-      legacyList.innerHTML = hist.slice(0, 60).map((h) => `
+    activityBlock.classList.remove('hidden');
+    el('fileActivityCount').textContent = String(hist.length);
+    el('btnToggleFileActivity').textContent = state.showFileActivity ? 'Hide' : 'Show';
+    const activityList = el('fileActivityList');
+    activityList.classList.toggle('hidden', !state.showFileActivity);
+    if (state.showFileActivity) {
+      activityList.innerHTML = hist.slice(0, 60).map((h) => `
         <div class="table-row">
           <div class="row-left">
             <span class="op-pill op-${escapeHtml(h.op)}">${opLetter(h.op)}</span>
@@ -1318,14 +1318,14 @@ function renderConversationsTab(inst) {
       `).join('');
     }
   } else {
-    legacyBlock.classList.add('hidden');
+    activityBlock.classList.add('hidden');
   }
 
   syncConvBulkBar();
 }
 
 // ==========================================
-// RIGHT PREVIEW SIDEBAR (Antigravity Markdown + Inline Diffs + Plan)
+// RIGHT PREVIEW SIDEBAR (Markdown + Inline Diffs + Plan)
 // ==========================================
 function buildEditableContextTemplate(conv, storageFolder) {
   const brand = (state.settings && state.settings.brandTitle) || 'Latch';
@@ -2925,11 +2925,9 @@ async function openSettingsModal(initialTab = 'branding') {
   if (el('chkDesktopNotifEnabled')) el('chkDesktopNotifEnabled').checked = s.desktopNotificationsEnabled !== false;
   if (el('chkNotifyInternalApprovals')) el('chkNotifyInternalApprovals').checked = s.notifyInternalApprovals !== false;
   if (el('chkDesktopNotifSound')) el('chkDesktopNotifSound').checked = s.desktopNotificationSound !== false;
-  const LEGACY_SOUND_PRESETS = { antigravity: 'marimba', soft: 'marimba', resolve: 'cadence', pulse: 'kalimba', chime: 'bowl' };
   const normalizeSoundPreset = (raw, fallback) => {
     const key = String(raw || '').trim().toLowerCase();
-    const mapped = LEGACY_SOUND_PRESETS[key] || key;
-    return ['marimba', 'cadence', 'kalimba', 'ripple', 'bowl'].includes(mapped) ? mapped : fallback;
+    return ['marimba', 'cadence', 'kalimba', 'ripple', 'bowl'].includes(key) ? key : fallback;
   };
   if (el('setDesktopNotifPreset')) el('setDesktopNotifPreset').value = normalizeSoundPreset(s.desktopNotificationPreset, 'marimba');
   if (el('setDesktopNotifDonePreset')) el('setDesktopNotifDonePreset').value = normalizeSoundPreset(s.desktopNotificationDonePreset, 'cadence');
@@ -3437,8 +3435,8 @@ el('btnSaveRuleModal').onclick = async () => {
   showToast(`Saved ${fileName} in ${folderLabel(targetFolder)} (auto-loaded by MCP)`);
 };
 
-el('btnToggleLegacyHistory').onclick = () => {
-  state.showLegacyHistory = !state.showLegacyHistory;
+el('btnToggleFileActivity').onclick = () => {
+  state.showFileActivity = !state.showFileActivity;
   const i = getSelectedInstance();
   if (i) renderConversationsTab(i);
 };
@@ -3958,7 +3956,7 @@ el('btnConfirmDelete').onclick = async () => {
 el('btnClearHistory').onclick = () => {
   const inst = getSelectedInstance();
   if (!inst || !inst.history.length) return;
-  openHistoryConfirmModal({ mode: 'clear', instId: inst.id, title: 'Clear Legacy File Activity?', msg: `Delete all ${inst.history.length} legacy file change records?` });
+  openHistoryConfirmModal({ mode: 'clear', instId: inst.id, title: 'Clear Unassigned File Activity?', msg: `Delete all ${inst.history.length} unassigned file change records?` });
 };
 
 el('btnCancelHistoryConfirm').onclick = () => { state.pendingHistoryAction = null; el('historyConfirmModal').classList.add('hidden'); };
@@ -3969,7 +3967,7 @@ el('btnDoHistoryConfirm').onclick = async () => {
   if (!act) return;
   if (act.mode === 'clear') {
     await window.latchApi.clearHistory(act.instId);
-    showToast('Cleared legacy activity', 'info');
+    showToast('Cleared file activity', 'info');
   } else if (act.mode === 'rollback-conv') {
     const res = await window.latchApi.rollbackConversation(act.instId, act.convId, act.toStepIndex || 0);
     showToast(res && res.ok ? `Rolled back ${res.revertedCount} step(s)` : `Rollback failed: ${(res && res.error) || 'Unknown error'}`, res && res.ok ? 'success' : 'error');

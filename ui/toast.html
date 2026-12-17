@@ -382,18 +382,11 @@
         return audioCtx;
       }
 
-      const LEGACY_PRESET_MAP = {
-        antigravity: 'marimba',
-        soft: 'marimba',
-        resolve: 'cadence',
-        pulse: 'kalimba',
-        chime: 'bowl'
-      };
+      const VALID_PRESETS = ['marimba', 'cadence', 'kalimba', 'ripple', 'bowl'];
 
       function normalizePreset(raw, kind) {
         const key = String(raw || '').trim().toLowerCase();
-        const mapped = LEGACY_PRESET_MAP[key] || key;
-        if (['marimba', 'cadence', 'kalimba', 'ripple', 'bowl'].includes(mapped)) return mapped;
+        if (VALID_PRESETS.includes(key)) return key;
         return kind === 'done' ? 'cadence' : 'marimba';
       }
 

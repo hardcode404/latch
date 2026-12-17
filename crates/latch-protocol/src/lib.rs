@@ -128,7 +128,7 @@ pub enum ToastIpcMessage {
     Ready,
 }
 
-/// Application settings mirroring `DEFAULT_SETTINGS` in `electron/instance-manager.js`.
+/// Application settings persisted under `~/.latch/gui-settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -225,7 +225,7 @@ impl Default for AppSettings {
     }
 }
 
-/// Parent -> MCP server NDJSON control messages (`--control-stdio` contract from Phase 0).
+/// Parent -> MCP server NDJSON control messages (`--control-stdio`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ParentControlMsg {
@@ -260,7 +260,7 @@ pub enum ParentControlMsg {
     Other,
 }
 
-/// MCP server -> Parent NDJSON control messages (`--control-stdio` contract from Phase 0).
+/// MCP server -> Parent NDJSON control messages (`--control-stdio`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ServerControlMsg {

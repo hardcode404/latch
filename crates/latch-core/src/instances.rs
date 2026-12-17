@@ -4068,7 +4068,7 @@ where
     let Some(src_obj) = raw_val.as_object() else {
         return default_val;
     };
-    // Merge field-by-field so one malformed/null legacy field never discards the rest of the config.
+    // Merge field-by-field so one malformed/null field never discards the rest of the config.
     for (k, v) in src_obj {
         if v.is_null() {
             continue;
@@ -4652,7 +4652,7 @@ mod tests {
     fn tolerant_settings_load_and_slim_step_serialization() {
         let tmp = std::env::temp_dir().join(format!("vb-tol-test-{}", generate_auth_token()));
         fs::create_dir_all(&tmp).unwrap();
-        // Mix valid Electron settings with a null legacy field and float uiScale
+        // Mix valid settings with a null field, float uiScale, and an unknown extra key
         fs::write(
             tmp.join("gui-settings.json"),
             r#"{
@@ -4663,7 +4663,7 @@ mod tests {
                 "lanControlEnabled": true,
                 "minimizeToTray": true,
                 "tailscalePath": null,
-                "unknownLegacyFlag": 123
+                "unknownExtraFlag": 123
             }"#,
         )
         .unwrap();

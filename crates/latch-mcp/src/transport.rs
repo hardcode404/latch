@@ -638,10 +638,10 @@ async fn handle_http_request(
                 .trim()
                 .to_string();
 
-            let is_legacy_sse = !session_id.is_empty()
+            let is_sse_session = !session_id.is_empty()
                 && state.lock().unwrap().sse_sessions.contains_key(&session_id);
             let method_str = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
-            if session_id.is_empty() && !is_legacy_sse && method_str == "initialize" {
+            if session_id.is_empty() && !is_sse_session && method_str == "initialize" {
                 session_id = generate_uuid_v4();
             }
 
@@ -661,7 +661,7 @@ async fn handle_http_request(
                 .map(|a| a.contains("text/event-stream"))
                 .unwrap_or(false);
             let stream_reply = accepts_sse
-                && !is_legacy_sse
+                && !is_sse_session
                 && method_str == "tools/call"
                 && msg.get("id").is_some();
 
@@ -696,7 +696,7 @@ async fn handle_http_request(
                     .header(CACHE_CONTROL, "no-cache, no-transform")
                     .header(CONNECTION, "keep-alive")
                     .header("X-Accel-Buffering", "no");
-                if !is_legacy_sse && !session_id.is_empty() {
+                if !is_sse_session && !session_id.is_empty() {
                     if let Ok(hv) = HeaderValue::from_str(&session_id) {
                         builder = builder.header("Mcp-Session-Id", hv);
                     }
@@ -711,7 +711,7 @@ async fn handle_http_request(
 
             let response = process_json_rpc_message(&state, &ctx, &msg).await;
             if let Some(resp_val) = response {
-                if is_legacy_sse {
+                if is_sse_session {
                     let payload = format!(
                         "event: message\ndata: {}\n\n",
                         serde_json::to_string(&resp_val).unwrap_or_default()
@@ -724,7 +724,7 @@ async fn handle_http_request(
                     }
                 }
                 let mut http_resp = json_response(StatusCode::OK, resp_val, allow_cors);
-                if !is_legacy_sse && !session_id.is_empty() {
+                if !is_sse_session && !session_id.is_empty() {
                     if let Ok(hv) = HeaderValue::from_str(&session_id) {
                         http_resp.headers_mut().insert("Mcp-Session-Id", hv);
                     }
@@ -732,7 +732,7 @@ async fn handle_http_request(
                 return http_resp;
             } else {
                 let mut builder = Response::builder().status(StatusCode::NO_CONTENT);
-                if !is_legacy_sse && !session_id.is_empty() {
+                if !is_sse_session && !session_id.is_empty() {
                     if let Ok(hv) = HeaderValue::from_str(&session_id) {
                         builder = builder.header("Mcp-Session-Id", hv);
                     }

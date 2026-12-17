@@ -28,7 +28,6 @@ pub const USER_SKILL_DIRS: &[&str] = &[
     ".agents/skills",
     ".claude/skills",
     ".codex/skills",
-    ".antigravity/skills",
 ];
 
 pub const PROJECT_SKILL_DIRS: &[&str] = &[

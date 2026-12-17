@@ -4253,11 +4253,12 @@ mod tests {
 
     #[tokio::test]
     async fn delete_blocks_secondary_workspace_root_and_screenshot_respects_read_only() {
-        let base = std::env::temp_dir().join(format!("vb-sec-tools-{}", unix_ms()));
+        let base = std::env::temp_dir().join(format!("latch-sec-tools-{}", unix_ms()));
         let dir_a = base.join("wsA");
         let dir_b = base.join("wsB");
         fs::create_dir_all(&dir_a).unwrap();
         fs::create_dir_all(&dir_b).unwrap();
+        let real_b = realpath_clean(&dir_b).unwrap();
 
         let cfg = McpServerConfig {
             root_dir: Some(dir_a.to_string_lossy().into_owned()),
@@ -4268,9 +4269,8 @@ mod tests {
         let state = Arc::new(Mutex::new(McpState::from_config(&cfg)));
         {
             let mut st = state.lock().unwrap();
-            let real_b = realpath_clean(&dir_b).unwrap();
             st.approved_sandbox_folders.insert(path_key_lower(&real_b));
-            st.configured_folders.push(real_b);
+            st.configured_folders.push(real_b.clone());
         }
 
         let ctx = RequestContext::default();
@@ -4278,7 +4278,7 @@ mod tests {
             &state,
             &ctx,
             "delete_file",
-            &json!({ "path": dir_b.to_string_lossy(), "recursive": true }),
+            &json!({ "path": real_b.to_string_lossy(), "recursive": true }),
         )
         .await
         .err()

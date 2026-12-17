@@ -1,4 +1,4 @@
-﻿<div align="center">
+<div align="center">
 
 <img src="./images/latch_logo.svg" alt="Latch Logo" width="112" />
 
@@ -12,30 +12,30 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg?style=flat-square)](https://github.com/hardcode404/latch)
 
 <p align="center">
-  Connect your local project folders, terminal, headless browser, project rules, skills, and external AI/MCP tools to ChatGPT, Claude, Gemini, or DeepSeek with one native, zero-Node executable and one MCP URL.
+  Connect your local project folders, terminal, headless browser, project rules, skills, and external AI/MCP tools to ChatGPT, Claude, Gemini, or DeepSeek with a single native executable and one MCP URL.
 </p>
 
 </div>
 
 ---
 
-## Why Latch
+## Overview
 
-Latch is a standalone **Rust + native OS WebView** (`wry`/`tao`, WebView2 on Windows) MCP workspace manager — shipping as a single ~10 MB portable binary with no Electron or Node.js runtime required, hardened security defaults, and automatic one-time data migration into `~/.latch/`.
+Latch is a standalone desktop MCP workspace manager built in **Rust** with the OS-native WebView (`wry`/`tao`) — shipping as a single ~9.5 MB portable binary with hardened security defaults, multi-folder workspace isolation, persistent living conversations, encrypted tunnels, and LAN mobile control.
 
 ---
 
 ## What Latch Does
 
 ### Workspace, Multi-Folder & Commands
-- **One Instance, Multiple Folders, Multiple Conversations:** Run separate native Rust MCP servers side-by-side (each with its own local port, Bearer auth token, and tunnel), create instances with multiple folders and a custom name, and work across all attached folders simultaneously (`<folderName>/<path>` and explicit `cwd`/`folder` targeting) so parallel chats never collide. Every folder includes quick **Open Folder**, **Terminal**, **VS Code**, and **Git branch/dirty** indicators.
+- **One Instance, Multiple Folders, Multiple Conversations:** Run separate native MCP servers side-by-side (each with its own local port, Bearer auth token, and tunnel), create instances with multiple folders and a custom name, and work across all attached folders simultaneously (`<folderName>/<path>` and explicit `cwd`/`folder` targeting) so parallel chats never collide. Every folder includes quick **Open Folder**, **Terminal**, **VS Code**, and **Git branch/dirty** indicators.
 - **All Folders Chat Scope & Command Hygiene:** Scope conversations to a single folder or **All Folders**, filter command history per folder, clear exited commands in one click, and automatically reconcile stale/dead commands after PC sleep or hibernation.
 - **Multi-Pin Conversations & Live Agent Activity:** Pin one or multiple active conversations so edits, commands, and plan milestones coming from parallel web chats stay attached to the right thread automatically, with a live header indicator while tools are running.
 - **Docked Markdown Preview, Sidebars & Themes:** Click any conversation, checkpoint, rule, or skill to read formatted Markdown, unified file diffs, or plan checklists in the docked right panel. Toggle the left sidebar (`Ctrl+B`) or right preview panel (`Ctrl+\`) anytime, and switch between true-black **Night Mode**, **Day Mode**, or **Match System**.
 - **Desktop Toast Notifier & Bundled Chrome Extension:** Built-in always-on-top native toast overlay with Web Audio chimes (`127.0.0.1:3789`) and an embedded **Latch Chat Notifier** Chrome extension that syncs automatically to `~/.latch/chrome-extension/` so Gemini, Claude, and ChatGPT approval prompts and finished responses alert you immediately.
 
 ### Living Memory, Diffs & Automatic Storage Hygiene
-- **Permanent Living Conversations (`CONV-XXXX`) & Per-Folder Isolation:** Every conversation gets a short Resume ID (e.g., `CONV-E100`; legacy `CTX-XXXX` IDs remain supported) that survives restarts. Multi-folder instances strictly isolate conversations, context meters, commands, and background jobs per folder — even over pooled/stateless HTTP sessions — and report passive `context_budget` telemetry.
+- **Permanent Living Conversations (`CONV-XXXX`) & Per-Folder Isolation:** Every conversation gets a short Resume ID (e.g., `CONV-E100`) that survives restarts. Multi-folder instances strictly isolate conversations, context meters, commands, and background jobs per folder — even over pooled/stateless HTTP sessions — and report passive `context_budget` telemetry.
 - **Per-Conversation Diffs, Rollback & Slimmed Archives:** Inspect red/green unified diffs per edit, revert an individual step, or roll back an entire conversation with disk-backed snapshots (`~/.latch/gui-snapshots/`). Deleting an instance automatically archives its conversations, checkpoints, and slimmed unified diffs so you can restore them into another instance later.
 - **Automatic Storage Hygiene:** Built-in caps keep `~/.latch/` lean over time:
   - `trash/` auto-prunes entries older than **7 days** or exceeding **250 MB** (oldest first), and automatically bypasses cache/temp folders (`.qa-profile`, `_edge_*`, `_chrome_*`, `DawnWebGPUCache`, `node_modules`, `.cache`, etc.) and single items over **100 MB**.
@@ -48,14 +48,14 @@ Latch is a standalone **Rust + native OS WebView** (`wry`/`tao`, WebView2 on Win
 
 ### Rules, Skills, Native CDP Browser & External MCP Hub
 - **App-Level & Instance-Level System Instructions + Custom Branding:** Define global instructions in **Settings -> System Instructions** and add folder-targeted instructions under **Rules & Skills** (**All Folders** or specific attached folders). Customize the MCP display name and icon (`.svg`, `.png`, or `.webp`).
-- **Auto-Loaded Project Rules & PC/Project Skills:** Automatically injects `.latchrules`, `AGENTS.md`, `CLAUDE.md`, or `.cursorrules` from the active folder, and auto-discovers `SKILL.md` skills from user PC folders (`~/.latch/skills`, `~/.gemini/skills`, `~/.agents/skills`, `~/.claude/skills`, plus custom paths) and project folders (`read_skill`).
-- **Native CDP Headless Browser & External MCP / Local LLM Hub:** Inspect local pages using system Edge/Chrome over direct Chrome DevTools Protocol (`browser_navigate`, `browser_screenshot`, `browser_interact`, `read_image`) without Playwright, and connect external stdio/HTTP/OAuth 2.0 PKCE MCP servers (such as Tripo Studio or `blender-mcp`) or local OpenAI-compatible LLM servers (`llama.cpp`, Unsloth, Ollama, LM Studio) through the same URL.
+- **Auto-Loaded Project Rules & PC/Project Skills:** Automatically injects `.latchrules`, `AGENTS.md`, `CLAUDE.md`, or `.cursorrules` from the active folder, and auto-discovers `SKILL.md` skills from user PC folders (`~/.latch/skills`, `~/.gemini/skills`, `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, plus custom paths) and project folders (`read_skill`).
+- **Native CDP Headless Browser & External MCP / Local LLM Hub:** Inspect local pages using system Edge/Chrome over direct Chrome DevTools Protocol (`browser_navigate`, `browser_screenshot`, `browser_interact`, `read_image`), and connect external stdio/HTTP/OAuth 2.0 PKCE MCP servers (such as Tripo Studio or `blender-mcp`) or local OpenAI-compatible LLM servers (`llama.cpp`, Unsloth, Ollama, LM Studio) through the same URL.
 
 ---
 
 ## Quick Start (Desktop App)
 
-Download the prebuilt standalone Windows executable from [GitHub Releases](https://github.com/hardcode404/latch/releases), or build from source with **Rust (stable)**:
+Download a prebuilt standalone binary from [GitHub Releases](https://github.com/hardcode404/latch/releases), or build from source with **Rust (stable)**:
 
 ```bash
 git clone https://github.com/hardcode404/latch.git
@@ -68,10 +68,6 @@ To build, test, smoke-test, and package the standalone Windows executable (`dist
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/package-win.ps1
 ```
-
-### Automatic First-Launch Data Migration
-
-On first launch, if `~/.latch/` is not yet initialized and legacy local workspace data exists on disk, Latch performs a **one-time, non-destructive copy** of your settings, instances, conversations, archives, checkpoints, rollback snapshots, OAuth tokens, LAN sessions, and user skills into `~/.latch/` without modifying your previous data directory.
 
 ### Connecting to Your AI Chat Client
 
@@ -166,9 +162,9 @@ Latch.exe --mcp-server /path/to/your/project --http 3737 --token <secret>
 latch/
 ├── crates/
 │   ├── latch-protocol/   # Shared IPC, settings, toast & NDJSON control schemas
-│   ├── latch-core/       # Instance manager, tunnels, LAN server, notifier, auto-migration
+│   ├── latch-core/       # Instance manager, tunnels, LAN server, notifier & storage
 │   ├── latch-mcp/        # Native MCP server, sandbox, policy, CDP browser & External MCP Hub
-│   └── latch-desktop/    # Native tao + wry WebView2 host, tray & Win32 toast overlay
+│   └── latch-desktop/    # Native tao + wry WebView host, tray & Win32 toast overlay
 ├── ui/                   # Embedded dashboard, LAN mobile UI & toast overlay
 ├── chrome-extension/     # Embedded Latch Chat Notifier (MV3)
 ├── images/               # Latch SVG, PNG & multi-resolution ICO brand assets

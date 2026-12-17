@@ -31,19 +31,21 @@ pub fn build_shell_command(cmd: &str, cwd: &Path, is_pwsh: bool) -> Command {
         let mut c = Command::new(if cfg!(windows) { "powershell.exe" } else { "pwsh" });
         c.args(["-NoProfile", "-Command", cmd]);
         c
-    } else if cfg!(windows) {
-        let mut c = Command::new("cmd.exe");
-        // Use raw_arg on Windows so quotes inside `cmd` (e.g. `node -e "console.log('hi')"`) are passed verbatim!
+    } else {
         #[cfg(windows)]
         {
+            let mut c = Command::new("cmd.exe");
+            // Use raw_arg on Windows so quotes inside `cmd` (e.g. `node -e "console.log('hi')"`) are passed verbatim!
             c.raw_arg(format!("/d /s /c \"{cmd}\""));
             c.creation_flags(0x0800_0000);
+            c
         }
-        c
-    } else {
-        let mut c = Command::new("/bin/sh");
-        c.args(["-c", cmd]);
-        c
+        #[cfg(not(windows))]
+        {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", cmd]);
+            c
+        }
     };
     #[cfg(windows)]
     if is_pwsh {

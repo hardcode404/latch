@@ -1,4 +1,4 @@
-/* Latch — Antigravity-Inspired Minimalist True-Black / Day Design System */
+/* Latch — Minimalist True-Black / Day Design System */
 
 :root,
 :root[data-theme="dark"] {
@@ -662,7 +662,7 @@ code, pre, .mono, .mono-val, .path-code, .endpoint-chip-text, .meta-box-code, .l
 }
 .compact-notice-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
 
-.checkpoints-section, .legacy-block { margin-top: 16px; }
+.checkpoints-section, .activity-block { margin-top: 16px; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 16px 0 9px; flex-wrap: wrap; }
 .section-heading strong { font-size: 12.5px; font-weight: 600; }
 .folder-pill-badge { font-size: 11px; font-weight: 550; padding: 1px 8px; border-radius: 999px; background: var(--accent-soft); border: 1px solid var(--accent-border); color: var(--accent); }
@@ -732,7 +732,7 @@ code, pre, .mono, .mono-val, .path-code, .endpoint-chip-text, .meta-box-code, .l
 }
 
 /* ==========================================
-   RIGHT PREVIEW SIDEBAR (Antigravity MD + Diffs)
+   RIGHT PREVIEW SIDEBAR (Markdown + Diffs)
    ========================================== */
 .right-header {
   padding: 14px 16px 12px;
@@ -863,7 +863,7 @@ code, pre, .mono, .mono-val, .path-code, .endpoint-chip-text, .meta-box-code, .l
 .log-msg.warn { color: #fbbf24; }
 
 /* ==========================================
-   BUTTONS, INPUTS, ANTIGRAVITY SETTINGS GROUPS & MODALS
+   BUTTONS, INPUTS, SETTINGS GROUPS & MODALS
    ========================================== */
 .btn, .icon-btn, .icon-btn-xs {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; border-radius: 8px;
@@ -903,7 +903,7 @@ code, pre, .mono, .mono-val, .path-code, .endpoint-chip-text, .meta-box-code, .l
 .checkbox-label { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-2); cursor: pointer; }
 .checkbox-label input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px; }
 
-/* Antigravity Grouped Settings Rows */
+/* Grouped Settings Rows */
 .ag-group { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--bg); }
 .ag-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
 .ag-row:last-child { border-bottom: none; }

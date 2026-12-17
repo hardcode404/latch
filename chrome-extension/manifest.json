@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Latch Chat Notifier",
-  "version": "1.3.13",
+  "version": "0.1.0",
   "description": "Read-only desktop toast & warm sound alerts via Latch when Gemini, Claude, or ChatGPT waits for tool approval (Always allow / Allow) or finishes a response.",
   "icons": {
     "16": "icons/icon16.png",

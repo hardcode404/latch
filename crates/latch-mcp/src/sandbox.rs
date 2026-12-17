@@ -634,7 +634,7 @@ impl UndoHistory {
 }
 
 // ==========================================
-// Trash Helpers (workspace-intel parity)
+// Trash Helpers
 // ==========================================
 
 fn trash_skip_regexes() -> &'static [Regex] {
@@ -828,7 +828,7 @@ pub fn prune_trash_dir(
 }
 
 // ==========================================
-// Line Diff Counting (server.js parity)
+// Line Diff Counting
 // ==========================================
 
 pub fn split_diff_lines(text: &str) -> Vec<&str> {

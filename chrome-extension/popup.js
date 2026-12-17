@@ -4,13 +4,6 @@
 const LATCH_NOTIFIER_URL = 'http://127.0.0.1:3789';
 const EXPECTED_WORKER_VERSION = 15;
 const VALID_PRESETS = ['marimba', 'cadence', 'kalimba', 'ripple', 'bowl'];
-const LEGACY_PRESET_MAP = {
-  antigravity: 'marimba',
-  soft: 'marimba',
-  resolve: 'cadence',
-  pulse: 'kalimba',
-  chime: 'bowl'
-};
 
 const el = (id) => document.getElementById(id);
 
@@ -19,8 +12,7 @@ let directDesktopReachable = false;
 
 function normalizePreset(raw, fallback) {
   const key = String(raw || '').trim().toLowerCase();
-  const mapped = LEGACY_PRESET_MAP[key] || key;
-  return VALID_PRESETS.includes(mapped) ? mapped : fallback;
+  return VALID_PRESETS.includes(key) ? key : fallback;
 }
 
 function formatRelativeTime(ts) {
@@ -250,14 +242,6 @@ async function init() {
   el('selPreset').value = approvalPreset;
   if (el('selDonePreset')) {
     el('selDonePreset').value = donePreset;
-  }
-
-  // Persist migrated preset names silently if storage still had legacy values
-  const migrationPatch = {};
-  if (settings.soundPreset && settings.soundPreset !== approvalPreset) migrationPatch.soundPreset = approvalPreset;
-  if (settings.doneSoundPreset && settings.doneSoundPreset !== donePreset) migrationPatch.doneSoundPreset = donePreset;
-  if (Object.keys(migrationPatch).length > 0) {
-    savePatch(migrationPatch).catch(() => {});
   }
 
   updateStatsLabel(stats);

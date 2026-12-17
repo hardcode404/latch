@@ -31,16 +31,10 @@ const PINNED_RECORD_TTL_MS: u64 = 4 * 60 * 60 * 1000;
 static NEXT_TOAST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn sanitize_preset(raw: &str, fallback: &str) -> String {
-    let val = raw.trim().to_ascii_lowercase();
-    let mapped = match val.as_str() {
-        "antigravity" | "soft" => "marimba",
-        "resolve" => "cadence",
-        "pulse" => "kalimba",
-        "chime" => "bowl",
-        other => other,
-    };
-    match mapped {
-        "marimba" | "cadence" | "kalimba" | "ripple" | "bowl" => mapped.to_string(),
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "marimba" | "cadence" | "kalimba" | "ripple" | "bowl" => {
+            raw.trim().to_ascii_lowercase()
+        }
         _ => fallback.to_string(),
     }
 }
@@ -189,7 +183,7 @@ pub struct NotifierHandle {
 impl NotifierHandle {
     /// Start the loopback HTTP notifier server on `127.0.0.1:<target_port>`.
     /// If `target_port` is occupied and non-zero, falls back to an ephemeral loopback port.
-    /// Pass `ui_sink = None` for headless HTTP unit tests (record-only mode, matching Electron tests).
+    /// Pass `ui_sink = None` for headless HTTP unit tests (record-only mode).
     pub async fn start(
         target_port: u16,
         initial_settings: AppSettings,
@@ -490,7 +484,7 @@ impl NotifierHandle {
         });
 
         if self.inner.has_ui {
-            // Render-ACK watchdog (2400ms), matching Electron desktop-notifier.js
+            // Render-ACK watchdog (2400ms)
             let handle_for_ack = self.clone();
             let id_for_ack = id.clone();
             self.inner.rt_handle.spawn(async move {
@@ -801,7 +795,7 @@ impl NotifierHandle {
             let _ = tx.send(outcome.clone());
         }
 
-        // Remove settled record after 15 seconds (matching Electron)
+        // Remove settled record after 15 seconds
         let inner = Arc::clone(&self.inner);
         let id_owned = id.to_string();
         self.inner.rt_handle.spawn(async move {
@@ -1067,13 +1061,13 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_presets_match_electron() {
+    fn sanitizes_sound_presets() {
         assert_eq!(sanitize_preset("marimba", "cadence"), "marimba");
-        assert_eq!(sanitize_preset("antigravity", "cadence"), "marimba");
-        assert_eq!(sanitize_preset("resolve", "marimba"), "cadence");
-        assert_eq!(sanitize_preset("pulse", "marimba"), "kalimba");
-        assert_eq!(sanitize_preset("chime", "marimba"), "bowl");
-        assert_eq!(sanitize_preset("soft", "cadence"), "marimba");
+        assert_eq!(sanitize_preset("cadence", "marimba"), "cadence");
+        assert_eq!(sanitize_preset("kalimba", "marimba"), "kalimba");
+        assert_eq!(sanitize_preset("ripple", "marimba"), "ripple");
+        assert_eq!(sanitize_preset("bowl", "marimba"), "bowl");
+        assert_eq!(sanitize_preset("MARIMBA", "cadence"), "marimba");
         assert_eq!(sanitize_preset("unknown", "cadence"), "cadence");
     }
 

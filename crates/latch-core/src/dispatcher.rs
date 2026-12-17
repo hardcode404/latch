@@ -47,7 +47,7 @@ impl DispatchOutcome {
     }
 }
 
-/// Phase 2c `CoreState` backed by `InstanceManager`, `NotifierHandle`, and `LanControlHandle`.
+/// Core desktop IPC dispatcher backed by `InstanceManager`, `NotifierHandle`, and `LanControlHandle`.
 /// Cloneable so async IPC tasks can execute off the GUI thread without blocking `tao`.
 #[derive(Clone)]
 pub struct CoreState {
@@ -866,11 +866,6 @@ impl CoreState {
                 }
                 DispatchOutcome::ok(id, json!(true))
             }
-            // Remaining channels belong to Phase 4 (external MCP OAuth/test)
-            channel if channel.starts_with("latch:") => DispatchOutcome::err(
-                id,
-                format!("Channel '{channel}' is scheduled for Phase 4 (External MCP Hub) porting."),
-            ),
             other => DispatchOutcome::err(id, format!("Unknown IPC channel: {other}")),
         }
     }
