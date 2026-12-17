@@ -1,0 +1,1027 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command as TokioCommand;
+
+use crate::storage::{hex_encode, random_bytes};
+
+pub const TAILSCALE_HTTPS_PORTS: [u16; 3] = [443, 8443, 10000];
+const CLOUDFLARED_RELEASE_BASE: &str =
+    "https://github.com/cloudflare/cloudflared/releases/latest/download";
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone)]
+pub enum TunnelCallbackEvent {
+    Log { level: String, message: String },
+    State {
+        status: String,
+        url: Option<String>,
+        error: Option<String>,
+        action_url: Option<String>,
+    },
+    Ready { url: String },
+}
+
+pub type TunnelCallback = Arc<dyn Fn(TunnelCallbackEvent) + Send + Sync>;
+
+pub struct ActiveTunnel {
+    stopped: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+    tailscale_off: Option<(PathBuf, u16)>,
+}
+
+impl ActiveTunnel {
+    pub async fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let pid = self.child_pid.lock().ok().and_then(|mut g| g.take());
+        if let Some(p) = pid {
+            kill_pid_tree(p);
+        }
+        if let Some((bin, https_port)) = &self.tailscale_off {
+            let _ = exec_cmd_output(
+                bin,
+                &[
+                    "funnel".to_string(),
+                    format!("--https={https_port}"),
+                    "off".to_string(),
+                ],
+                Duration::from_secs(8),
+            )
+            .await;
+        }
+    }
+}
+
+pub fn compute_tunnel_backoff_ms(attempt: u32) -> u64 {
+    let n = attempt.max(1).min(8);
+    (1000u64.saturating_mul(1u64 << (n - 1))).min(30_000)
+}
+
+pub fn extract_trycloudflare_url(text: &str) -> Option<String> {
+    let mut search = text;
+    while let Some(idx) = search.find("https://") {
+        let rest = &search[idx..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == ':' || c == '/'))
+            .unwrap_or(rest.len());
+        let candidate = &rest[..end];
+        if let Some(host) = candidate.strip_prefix("https://") {
+            let host_only = host.split('/').next().unwrap_or("");
+            if let Some(sub) = host_only.strip_suffix(".trycloudflare.com") {
+                if !sub.is_empty()
+                    && sub
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-')
+                {
+                    return Some(format!("https://{host_only}"));
+                }
+            }
+        }
+        search = &rest[8..];
+    }
+    None
+}
+
+pub fn extract_tailscale_action_url(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let needle = "https://login.tailscale.com/";
+    if let Some(idx) = lower.find(needle) {
+        let rest = &text[idx..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(rest.len());
+        return rest[..end].to_string();
+    }
+    String::new()
+}
+
+pub fn build_tailscale_public_url(dns_name: &str, https_port: u16) -> String {
+    let clean = dns_name.trim().trim_end_matches('.');
+    if clean.is_empty() {
+        return String::new();
+    }
+    if https_port == 443 || https_port == 0 {
+        format!("https://{clean}")
+    } else {
+        format!("https://{clean}:{https_port}")
+    }
+}
+
+pub fn generate_random_tailscale_hostname(prefix: &str) -> String {
+    let clean_prefix: String = prefix
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
+    let p = if clean_prefix.is_empty() {
+        "latch"
+    } else {
+        clean_prefix.as_str()
+    };
+    format!("{p}-{}", hex_encode(&random_bytes(3)))
+}
+
+pub fn sanitize_tailscale_hostname(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    let clipped: String = trimmed.chars().take(63).collect();
+    let final_s = clipped.trim_end_matches('-').to_string();
+    if final_s.len() < 2 {
+        return String::new();
+    }
+    final_s
+}
+
+pub fn find_tailscale_binary(custom_path: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = custom_path {
+        let trimmed = raw.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+        let pf86 = std::env::var("ProgramFiles(x86)")
+            .unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        candidates.push(PathBuf::from(&pf).join(r"Tailscale\tailscale.exe"));
+        candidates.push(PathBuf::from(&pf86).join(r"Tailscale\tailscale.exe"));
+        if !local_app.is_empty() {
+            candidates.push(PathBuf::from(&local_app).join(r"Programs\Tailscale\tailscale.exe"));
+        }
+        candidates.push(PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from(
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        ));
+        candidates.push(PathBuf::from("/usr/local/bin/tailscale"));
+        candidates.push(PathBuf::from("/opt/homebrew/bin/tailscale"));
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        candidates.push(PathBuf::from("/usr/bin/tailscale"));
+        candidates.push(PathBuf::from("/usr/local/bin/tailscale"));
+    }
+
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+
+    let exe_name = if cfg!(target_os = "windows") {
+        "tailscale.exe"
+    } else {
+        "tailscale"
+    };
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let full = dir.join(exe_name);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+async fn exec_cmd_output(
+    bin: &Path,
+    args: &[String],
+    timeout: Duration,
+) -> Result<(bool, i32, String, String), String> {
+    let mut cmd = TokioCommand::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| "Command timed out".to_string())?
+        .map_err(|e| e.to_string())?;
+    let code = out.status.code().unwrap_or(if out.status.success() { 0 } else { 1 });
+    Ok((
+        out.status.success(),
+        code,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+pub async fn get_tailscale_status(custom_path: Option<&str>) -> Value {
+    let Some(bin) = find_tailscale_binary(custom_path) else {
+        return json!({
+            "ok": false,
+            "installed": false,
+            "connected": false,
+            "backendState": "NotInstalled",
+            "dnsName": "",
+            "certDomains": [],
+            "httpsEnabled": false,
+            "error": "Tailscale CLI not found. Install Tailscale from https://tailscale.com/download and sign in."
+        });
+    };
+
+    let res = exec_cmd_output(
+        &bin,
+        &["status".to_string(), "--json".to_string()],
+        Duration::from_secs(10),
+    )
+    .await;
+
+    let (ok, _code, stdout, stderr) = match res {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            return json!({
+                "ok": false,
+                "installed": true,
+                "connected": false,
+                "backendState": "Error",
+                "dnsName": "",
+                "certDomains": [],
+                "httpsEnabled": false,
+                "error": err
+            });
+        }
+    };
+
+    if !ok {
+        let combined = format!("{stderr}\n{stdout}").trim().to_string();
+        return json!({
+            "ok": false,
+            "installed": true,
+            "connected": false,
+            "backendState": "Error",
+            "dnsName": "",
+            "certDomains": [],
+            "httpsEnabled": false,
+            "error": if combined.is_empty() { "Failed to query Tailscale status.".to_string() } else { combined }
+        });
+    }
+
+    let data: Value = match serde_json::from_str(&stdout) {
+        Ok(v) => v,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "installed": true,
+                "connected": false,
+                "backendState": "ParseError",
+                "dnsName": "",
+                "certDomains": [],
+                "httpsEnabled": false,
+                "error": format!("Could not parse Tailscale status: {e}")
+            });
+        }
+    };
+
+    let backend_state = data
+        .get("BackendState")
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown")
+        .to_string();
+    let connected = backend_state == "Running";
+    let raw_dns = data
+        .get("Self")
+        .and_then(|s| s.get("DNSName"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let cert_domains: Vec<String> = data
+        .get("CertDomains")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|d| d.trim_end_matches('.').to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let dns_name = {
+        let clean = raw_dns.trim_end_matches('.');
+        if !clean.is_empty() {
+            clean.to_string()
+        } else {
+            cert_domains.first().cloned().unwrap_or_default()
+        }
+    };
+    let https_enabled = !cert_domains.is_empty();
+    let err_msg = if connected {
+        if dns_name.is_empty() {
+            "MagicDNS name not found. Enable MagicDNS in Tailscale Admin -> DNS.".to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        format!("Tailscale is {backend_state}. Open Tailscale and sign in.")
+    };
+
+    json!({
+        "ok": connected && !dns_name.is_empty(),
+        "installed": true,
+        "connected": connected,
+        "backendState": backend_state,
+        "dnsName": dns_name,
+        "certDomains": cert_domains,
+        "httpsEnabled": https_enabled,
+        "error": err_msg
+    })
+}
+
+pub async fn rotate_tailscale_hostname(
+    custom_path: Option<&str>,
+    requested_hostname: &str,
+) -> Value {
+    let Some(bin) = find_tailscale_binary(custom_path) else {
+        return json!({
+            "ok": false,
+            "error": "Tailscale CLI not found. Install Tailscale from https://tailscale.com/download and sign in."
+        });
+    };
+
+    let before = get_tailscale_status(custom_path).await;
+    if before.get("ok").and_then(Value::as_bool) != Some(true) {
+        return json!({
+            "ok": false,
+            "error": before.get("error").and_then(Value::as_str).unwrap_or("Tailscale is not connected.")
+        });
+    }
+    let prev_dns = before
+        .get("dnsName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let next_host = if !requested_hostname.trim().is_empty() {
+        sanitize_tailscale_hostname(requested_hostname)
+    } else {
+        generate_random_tailscale_hostname("latch")
+    };
+    if next_host.is_empty() {
+        return json!({
+            "ok": false,
+            "error": "Invalid hostname. Use 2-63 lowercase letters, numbers, or hyphens."
+        });
+    }
+
+    let res = exec_cmd_output(
+        &bin,
+        &["set".to_string(), format!("--hostname={next_host}")],
+        Duration::from_secs(15),
+    )
+    .await;
+
+    match res {
+        Ok((true, _, _, _)) => {}
+        Ok((false, _, stdout, stderr)) => {
+            let combined = format!("{stderr}\n{stdout}").trim().to_string();
+            let lower = combined.to_ascii_lowercase();
+            let needs_op = lower.contains("access denied")
+                || lower.contains("permission")
+                || lower.contains("operator")
+                || lower.contains("not allowed")
+                || lower.contains("must be root");
+            let hint = if needs_op && cfg!(target_os = "windows") {
+                " Run once in an Administrator terminal: tailscale set --operator=%USERNAME%"
+            } else {
+                ""
+            };
+            return json!({
+                "ok": false,
+                "hostname": next_host,
+                "previousDnsName": prev_dns,
+                "error": format!("{}{hint}", if combined.is_empty() { "Failed to update Tailscale hostname." } else { &combined }).trim()
+            });
+        }
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "hostname": next_host,
+                "previousDnsName": prev_dns,
+                "error": e
+            });
+        }
+    }
+
+    let mut latest_dns = prev_dns.clone();
+    let expected_prefix = format!("{next_host}.");
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let st = get_tailscale_status(custom_path).await;
+        if st.get("ok").and_then(Value::as_bool) == Some(true) {
+            if let Some(dns) = st.get("dnsName").and_then(Value::as_str) {
+                if !dns.is_empty() {
+                    latest_dns = dns.to_string();
+                    if dns.to_ascii_lowercase().starts_with(&expected_prefix) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if !latest_dns.to_ascii_lowercase().starts_with(&expected_prefix) {
+        if let Some(dot) = prev_dns.find('.') {
+            latest_dns = format!("{next_host}{}", &prev_dns[dot..]);
+        }
+    }
+
+    json!({
+        "ok": true,
+        "hostname": next_host,
+        "previousDnsName": prev_dns,
+        "dnsName": latest_dns
+    })
+}
+
+pub fn find_cloudflared_binary(cache_dir: &Path) -> Option<PathBuf> {
+    let exe_name = if cfg!(target_os = "windows") {
+        "cloudflared.exe"
+    } else {
+        "cloudflared"
+    };
+
+    let cached = cache_dir.join(exe_name);
+    if is_valid_binary(&cached) {
+        return Some(cached);
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let local = cwd.join(exe_name);
+        if is_valid_binary(&local) {
+            return Some(local);
+        }
+    }
+
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let full = dir.join(exe_name);
+            if is_valid_binary(&full) {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+fn is_valid_binary(p: &Path) -> bool {
+    fs::metadata(p)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+pub async fn ensure_cloudflared_binary(
+    cache_dir: &Path,
+    on_status: Option<Arc<dyn Fn(String) + Send + Sync>>,
+) -> Result<PathBuf, String> {
+    if let Some(found) = find_cloudflared_binary(cache_dir) {
+        return Ok(found);
+    }
+
+    let (asset_name, exe_name, is_tgz) = if cfg!(target_os = "windows") {
+        ("cloudflared-windows-amd64.exe", "cloudflared.exe", false)
+    } else if cfg!(target_os = "macos") {
+        let asset = if cfg!(target_arch = "aarch64") {
+            "cloudflared-darwin-arm64.tgz"
+        } else {
+            "cloudflared-darwin-amd64.tgz"
+        };
+        (asset, "cloudflared", true)
+    } else if cfg!(target_os = "linux") {
+        let asset = if cfg!(target_arch = "aarch64") {
+            "cloudflared-linux-arm64"
+        } else {
+            "cloudflared-linux-amd64"
+        };
+        (asset, "cloudflared", false)
+    } else {
+        return Err("Unsupported platform for automatic cloudflared install.".to_string());
+    };
+
+    fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("Failed to create cloudflared cache dir: {e}"))?;
+
+    if let Some(cb) = &on_status {
+        cb(format!(
+            "Installing Cloudflare tunnel binary ({asset_name})..."
+        ));
+    }
+
+    let url = format!("{CLOUDFLARED_RELEASE_BASE}/{asset_name}");
+    let staging_name = format!(".cloudflared-dl-{}-{asset_name}", hex_encode(&random_bytes(4)));
+    let staging_path = cache_dir.join(staging_name);
+    let final_path = cache_dir.join(exe_name);
+
+    let curl_bin = if cfg!(target_os = "windows") {
+        PathBuf::from("curl.exe")
+    } else {
+        PathBuf::from("curl")
+    };
+
+    let dl = exec_cmd_output(
+        &curl_bin,
+        &[
+            "-fsSL".to_string(),
+            "--max-time".to_string(),
+            "60".to_string(),
+            "-o".to_string(),
+            staging_path.to_string_lossy().into_owned(),
+            url,
+        ],
+        Duration::from_secs(65),
+    )
+    .await;
+
+    match dl {
+        Ok((true, _, _, _)) => {}
+        Ok((false, code, _, stderr)) => {
+            let _ = fs::remove_file(&staging_path);
+            return Err(format!(
+                "Failed to download cloudflared (curl exit {code}): {}",
+                stderr.trim()
+            ));
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&staging_path);
+            return Err(format!("Failed to run curl to download cloudflared: {e}"));
+        }
+    }
+
+    if is_tgz {
+        let tar_res = exec_cmd_output(
+            Path::new("tar"),
+            &[
+                "-xzf".to_string(),
+                staging_path.to_string_lossy().into_owned(),
+                "-C".to_string(),
+                cache_dir.to_string_lossy().into_owned(),
+                "--".to_string(),
+                exe_name.to_string(),
+            ],
+            Duration::from_secs(20),
+        )
+        .await;
+        let _ = fs::remove_file(&staging_path);
+        match tar_res {
+            Ok((true, _, _, _)) => {}
+            _ => return Err("Failed to extract cloudflared archive.".to_string()),
+        }
+    } else {
+        if let Err(e) = fs::rename(&staging_path, &final_path) {
+            let _ = fs::remove_file(&staging_path);
+            return Err(format!("Failed to install cloudflared binary: {e}"));
+        }
+    }
+
+    if !is_valid_binary(&final_path) {
+        return Err("Downloaded cloudflared binary is invalid or empty.".to_string());
+    }
+
+    if let Some(cb) = &on_status {
+        cb("Cloudflared tunnel binary installed successfully.".to_string());
+    }
+
+    Ok(final_path)
+}
+
+pub fn spawn_cloudflare_tunnel(
+    rt_handle: &tokio::runtime::Handle,
+    cloudflared_bin: PathBuf,
+    local_port: u16,
+    use_named_tunnel: bool,
+    tunnel_token: String,
+    fixed_public_url: String,
+    cb: TunnelCallback,
+) -> ActiveTunnel {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let child_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+
+    let stopped_task = Arc::clone(&stopped);
+    let pid_task = Arc::clone(&child_pid);
+
+    rt_handle.spawn(async move {
+        let mut attempt: u32 = 0;
+
+        while !stopped_task.load(Ordering::SeqCst) {
+            attempt = attempt.saturating_add(1);
+            cb(TunnelCallbackEvent::State {
+                status: if attempt == 1 {
+                    "connecting".to_string()
+                } else {
+                    "reconnecting".to_string()
+                },
+                url: None,
+                error: None,
+                action_url: None,
+            });
+
+            let mut cmd = TokioCommand::new(&cloudflared_bin);
+            cmd.env_remove("TUNNEL_TOKEN")
+                .env_remove("TUNNEL_TOKEN_FILE")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+
+            if use_named_tunnel && !tunnel_token.trim().is_empty() {
+                cmd.env("TUNNEL_TOKEN", tunnel_token.trim())
+                    .args(["tunnel", "--no-autoupdate", "run"]);
+            } else {
+                cmd.args([
+                    "tunnel",
+                    "--no-autoupdate",
+                    "--url",
+                    &format!("http://127.0.0.1:{local_port}"),
+                ]);
+            }
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let msg = format!("Failed to spawn cloudflared: {e}");
+                    cb(TunnelCallbackEvent::Log {
+                        level: "error".to_string(),
+                        message: msg.clone(),
+                    });
+                    cb(TunnelCallbackEvent::State {
+                        status: "error".to_string(),
+                        url: None,
+                        error: Some(msg),
+                        action_url: None,
+                    });
+                    break;
+                }
+            };
+
+            if let Ok(mut g) = pid_task.lock() {
+                *g = child.id();
+            }
+
+            let announced = Arc::new(AtomicBool::new(false));
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+
+            let spawn_reader = |stream: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+                                cb_r: TunnelCallback,
+                                ann: Arc<AtomicBool>,
+                                fixed_url: String,
+                                named: bool| {
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(stream).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if !ann.load(Ordering::SeqCst) {
+                            if let Some(url) = extract_trycloudflare_url(trimmed) {
+                                ann.store(true, Ordering::SeqCst);
+                                cb_r(TunnelCallbackEvent::Log {
+                                    level: "info".to_string(),
+                                    message: format!("Cloudflare quick tunnel online: {url}"),
+                                });
+                                cb_r(TunnelCallbackEvent::State {
+                                    status: "online".to_string(),
+                                    url: Some(url.clone()),
+                                    error: Some(String::new()),
+                                    action_url: None,
+                                });
+                                cb_r(TunnelCallbackEvent::Ready { url });
+                            } else if named
+                                && trimmed
+                                    .to_ascii_lowercase()
+                                    .contains("registered tunnel connection")
+                                && !fixed_url.is_empty()
+                            {
+                                ann.store(true, Ordering::SeqCst);
+                                cb_r(TunnelCallbackEvent::State {
+                                    status: "online".to_string(),
+                                    url: Some(fixed_url.clone()),
+                                    error: Some(String::new()),
+                                    action_url: None,
+                                });
+                                cb_r(TunnelCallbackEvent::Ready {
+                                    url: fixed_url.clone(),
+                                });
+                            }
+                        }
+                    }
+                })
+            };
+
+            if let Some(s) = stdout {
+                spawn_reader(
+                    Box::new(s),
+                    Arc::clone(&cb),
+                    Arc::clone(&announced),
+                    fixed_public_url.clone(),
+                    use_named_tunnel,
+                );
+            }
+            if let Some(s) = stderr {
+                spawn_reader(
+                    Box::new(s),
+                    Arc::clone(&cb),
+                    Arc::clone(&announced),
+                    fixed_public_url.clone(),
+                    use_named_tunnel,
+                );
+            }
+
+            let status = child.wait().await;
+            if let Ok(mut g) = pid_task.lock() {
+                *g = None;
+            }
+            if stopped_task.load(Ordering::SeqCst) {
+                break;
+            }
+            if announced.load(Ordering::SeqCst) {
+                attempt = 0;
+            }
+            let delay = compute_tunnel_backoff_ms(attempt);
+            let code_str = status
+                .ok()
+                .and_then(|s| s.code())
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string());
+            cb(TunnelCallbackEvent::Log {
+                level: "warn".to_string(),
+                message: format!("Cloudflare tunnel exited ({code_str}); reconnecting in {delay}ms..."),
+            });
+            cb(TunnelCallbackEvent::State {
+                status: "reconnecting".to_string(),
+                url: None,
+                error: None,
+                action_url: None,
+            });
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    });
+
+    ActiveTunnel {
+        stopped,
+        child_pid,
+        tailscale_off: None,
+    }
+}
+
+pub fn spawn_tailscale_tunnel(
+    rt_handle: &tokio::runtime::Handle,
+    tailscale_path_setting: Option<String>,
+    local_port: u16,
+    https_port: u16,
+    cb: TunnelCallback,
+) -> ActiveTunnel {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let child_pid = Arc::new(Mutex::new(None));
+    let effective_port = if TAILSCALE_HTTPS_PORTS.contains(&https_port) {
+        https_port
+    } else {
+        443
+    };
+    let bin_opt = find_tailscale_binary(tailscale_path_setting.as_deref());
+    let tailscale_off = bin_opt.clone().map(|b| (b, effective_port));
+
+    let stopped_task = Arc::clone(&stopped);
+    rt_handle.spawn(async move {
+        cb(TunnelCallbackEvent::State {
+            status: "connecting".to_string(),
+            url: None,
+            error: None,
+            action_url: None,
+        });
+        cb(TunnelCallbackEvent::Log {
+            level: "info".to_string(),
+            message: format!(
+                "Starting Tailscale Funnel (HTTPS :{effective_port} -> 127.0.0.1:{local_port})..."
+            ),
+        });
+
+        let status = get_tailscale_status(tailscale_path_setting.as_deref()).await;
+        if stopped_task.load(Ordering::SeqCst) {
+            return;
+        }
+        if status.get("ok").and_then(Value::as_bool) != Some(true) {
+            let err = status
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Tailscale is not connected.")
+                .to_string();
+            cb(TunnelCallbackEvent::Log {
+                level: "error".to_string(),
+                message: err.clone(),
+            });
+            cb(TunnelCallbackEvent::State {
+                status: "error".to_string(),
+                url: None,
+                error: Some(err),
+                action_url: None,
+            });
+            return;
+        }
+
+        let Some(bin) = bin_opt else {
+            return;
+        };
+        let dns_name = status
+            .get("dnsName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let funnel_res = exec_cmd_output(
+            &bin,
+            &[
+                "funnel".to_string(),
+                "--bg".to_string(),
+                format!("--https={effective_port}"),
+                format!("http://127.0.0.1:{local_port}"),
+            ],
+            Duration::from_secs(25),
+        )
+        .await;
+        if stopped_task.load(Ordering::SeqCst) {
+            return;
+        }
+
+        match funnel_res {
+            Ok((true, _, stdout, stderr)) => {
+                let combined = format!("{stdout}\n{stderr}").trim().to_string();
+                for line in combined.lines() {
+                    if !line.trim().is_empty() {
+                        cb(TunnelCallbackEvent::Log {
+                            level: "info".to_string(),
+                            message: line.trim().to_string(),
+                        });
+                    }
+                }
+                let mut active_url = build_tailscale_public_url(&dns_name, effective_port);
+                cb(TunnelCallbackEvent::State {
+                    status: "online".to_string(),
+                    url: Some(active_url.clone()),
+                    error: Some(String::new()),
+                    action_url: Some(String::new()),
+                });
+                cb(TunnelCallbackEvent::Ready {
+                    url: active_url.clone(),
+                });
+
+                // Periodic health check every 30s
+                while !stopped_task.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    if stopped_task.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let st = get_tailscale_status(tailscale_path_setting.as_deref()).await;
+                    if stopped_task.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if st.get("ok").and_then(Value::as_bool) != Some(true) {
+                        let err = st
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Tailscale health check failed")
+                            .to_string();
+                        cb(TunnelCallbackEvent::State {
+                            status: "reconnecting".to_string(),
+                            url: None,
+                            error: Some(err),
+                            action_url: None,
+                        });
+                    } else if let Some(dns) = st.get("dnsName").and_then(Value::as_str) {
+                        let latest = build_tailscale_public_url(dns, effective_port);
+                        if !latest.is_empty() && latest != active_url {
+                            active_url = latest.clone();
+                            cb(TunnelCallbackEvent::Ready { url: latest });
+                        }
+                        cb(TunnelCallbackEvent::State {
+                            status: "online".to_string(),
+                            url: Some(active_url.clone()),
+                            error: Some(String::new()),
+                            action_url: None,
+                        });
+                    }
+                }
+            }
+            Ok((false, code, stdout, stderr)) => {
+                let combined = format!("{stdout}\n{stderr}").trim().to_string();
+                let action_url = extract_tailscale_action_url(&combined);
+                let msg = if combined.is_empty() {
+                    format!("tailscale funnel exited with code {code}")
+                } else {
+                    combined
+                };
+                cb(TunnelCallbackEvent::Log {
+                    level: "error".to_string(),
+                    message: format!("Tailscale Funnel error: {msg}"),
+                });
+                cb(TunnelCallbackEvent::State {
+                    status: "error".to_string(),
+                    url: None,
+                    error: Some(msg),
+                    action_url: Some(action_url),
+                });
+            }
+            Err(e) => {
+                cb(TunnelCallbackEvent::State {
+                    status: "error".to_string(),
+                    url: None,
+                    error: Some(e),
+                    action_url: None,
+                });
+            }
+        }
+    });
+
+    ActiveTunnel {
+        stopped,
+        child_pid,
+        tailscale_off,
+    }
+}
+
+fn kill_pid_tree(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_trycloudflare_and_tailscale_urls() {
+        let log = "INF |  https://quiet-river-91ab.trycloudflare.com  |";
+        assert_eq!(
+            extract_trycloudflare_url(log).as_deref(),
+            Some("https://quiet-river-91ab.trycloudflare.com")
+        );
+        assert!(extract_trycloudflare_url("https://example.com").is_none());
+
+        let ts = "Funnel is not enabled. Visit https://login.tailscale.com/f/funnel?node=abc123 to enable.";
+        assert_eq!(
+            extract_tailscale_action_url(ts),
+            "https://login.tailscale.com/f/funnel?node=abc123"
+        );
+    }
+
+    #[test]
+    fn sanitizes_tailscale_hostnames_and_builds_urls() {
+        assert_eq!(sanitize_tailscale_hostname("My_Host 01!!"), "my-host-01");
+        assert_eq!(sanitize_tailscale_hostname("a"), "");
+        assert_eq!(
+            build_tailscale_public_url("my-pc.tailnet.ts.net.", 443),
+            "https://my-pc.tailnet.ts.net"
+        );
+        assert_eq!(
+            build_tailscale_public_url("my-pc.tailnet.ts.net", 8443),
+            "https://my-pc.tailnet.ts.net:8443"
+        );
+        assert_eq!(compute_tunnel_backoff_ms(1), 1000);
+        assert_eq!(compute_tunnel_backoff_ms(6), 30000);
+    }
+}

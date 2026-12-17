@@ -1,0 +1,25 @@
+[package]
+name = "latch-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+image.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tao.workspace = true
+tokio.workspace = true
+tray-icon.workspace = true
+wry.workspace = true
+latch-core = { path = "../latch-core" }
+latch-mcp = { path = "../latch-mcp" }
+latch-protocol = { path = "../latch-protocol" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1"

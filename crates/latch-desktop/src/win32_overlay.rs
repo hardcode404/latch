@@ -1,0 +1,451 @@
+#[cfg(target_os = "windows")]
+mod imp {
+    use std::path::Path;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, RECT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        AttachThreadInput, CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+        QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetForegroundWindow,
+        GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, SystemParametersInfoW, ASFW_ANY, GWL_EXSTYLE, HWND_TOPMOST, SPI_GETWORKAREA,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+
+    /// Configure a Win32 HWND as a non-focus-stealing, taskbar-hidden, always-on-top toast overlay.
+    pub fn configure_toast_window(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next = (ex & !(WS_EX_APPWINDOW as isize))
+                | (WS_EX_NOACTIVATE as isize)
+                | (WS_EX_TOOLWINDOW as isize)
+                | (WS_EX_TOPMOST as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Position the toast overlay in the primary monitor work area's bottom-right corner
+    /// and reveal it without activating or stealing focus from the foreground app.
+    pub fn position_toast_bottom_right(
+        hwnd_raw: isize,
+        width_logical: f64,
+        height_logical: f64,
+        scale_factor: f64,
+    ) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        let clamped_h = height_logical.clamp(0.0, 580.0).ceil();
+        if clamped_h <= 0.0 {
+            hide_toast_window(hwnd_raw);
+            return;
+        }
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
+        let width_px = (width_logical * scale).round() as i32;
+        let height_px = (clamped_h * scale).round() as i32;
+        let margin_px = (10.0 * scale).round() as i32;
+
+        let mut work = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        };
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                (&mut work as *mut RECT).cast(),
+                0,
+            );
+            let x = (work.right - width_px - margin_px).max(work.left);
+            let y = (work.bottom - height_px - margin_px).max(work.top);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                width_px,
+                height_px,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    pub fn hide_toast_window(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            ShowWindow(hwnd_raw as HWND, SW_HIDE);
+        }
+    }
+
+    /// Query the primary monitor work area for diagnostics / tests.
+    pub fn primary_work_area() -> (i32, i32, i32, i32) {
+        let mut work = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        };
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                (&mut work as *mut RECT).cast(),
+                0,
+            );
+        }
+        (work.left, work.top, work.right, work.bottom)
+    }
+
+    struct EnumState {
+        target_proc: String,
+        hint1: String,
+        hint2: String,
+        best_hwnd: HWND,
+        best_score: i32,
+    }
+
+    fn process_stem_for_pid(pid: u32) -> Option<String> {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut buf = vec![0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(h);
+            if ok == 0 || len == 0 {
+                return None;
+            }
+            let path = String::from_utf16_lossy(&buf[..len as usize]);
+            Path::new(&path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        }
+    }
+
+    unsafe extern "system" fn enum_browser_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let state = &mut *(lparam as *mut EnumState);
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return 1;
+        }
+        let Some(stem) = process_stem_for_pid(pid) else {
+            return 1;
+        };
+        let proc_bonus = if stem == state.target_proc {
+            20
+        } else if matches!(
+            stem.as_str(),
+            "chrome" | "msedge" | "brave" | "vivaldi" | "opera"
+        ) {
+            10
+        } else {
+            return 1;
+        };
+
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let written = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if written <= 0 {
+            return 1;
+        }
+        let title_lower = String::from_utf16_lossy(&buf[..written as usize]).to_ascii_lowercase();
+        let mut score = proc_bonus;
+        if state.hint1.len() >= 3 && title_lower.contains(&state.hint1) {
+            score += 100;
+        }
+        if state.hint2.len() >= 3 && title_lower.contains(&state.hint2) {
+            score += 40;
+        }
+        if score > state.best_score {
+            state.best_score = score;
+            state.best_hwnd = hwnd;
+        }
+        1
+    }
+
+    /// Native Win32 browser foreground handoff replacing PowerShell `Add-Type` C# in Electron.
+    pub fn focus_browser_window(browser_process: &str, tab_title: &str, platform: &str) -> bool {
+        let mut state = EnumState {
+            target_proc: browser_process.trim().to_ascii_lowercase(),
+            hint1: tab_title.trim().to_ascii_lowercase(),
+            hint2: platform.trim().to_ascii_lowercase(),
+            best_hwnd: std::ptr::null_mut(),
+            best_score: -1,
+        };
+        unsafe {
+            EnumWindows(Some(enum_browser_proc), (&mut state as *mut EnumState) as LPARAM);
+            if state.best_hwnd.is_null() {
+                return false;
+            }
+            let target = state.best_hwnd;
+            AllowSetForegroundWindow(ASFW_ANY);
+            if IsIconic(target) != 0 {
+                ShowWindow(target, SW_RESTORE);
+            }
+            let cur_tid = GetCurrentThreadId();
+            let fg = GetForegroundWindow();
+            let mut fg_pid = 0u32;
+            let fg_tid = if !fg.is_null() {
+                GetWindowThreadProcessId(fg, &mut fg_pid)
+            } else {
+                0
+            };
+            let mut target_pid = 0u32;
+            let target_tid = GetWindowThreadProcessId(target, &mut target_pid);
+
+            if fg_tid != 0 && fg_tid != cur_tid {
+                AttachThreadInput(cur_tid, fg_tid, 1);
+            }
+            if target_tid != 0 && target_tid != cur_tid {
+                AttachThreadInput(cur_tid, target_tid, 1);
+            }
+            BringWindowToTop(target);
+            SetForegroundWindow(target);
+            if target_tid != 0 && target_tid != cur_tid {
+                AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if fg_tid != 0 && fg_tid != cur_tid {
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+        }
+        true
+    }
+
+    pub struct SingleInstanceGuard {
+        handle: HANDLE,
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    /// Acquires a per-user Windows named mutex. Returns `None` if another `latch-desktop` instance
+    /// already holds it, after attempting to restore and focus that instance's main window.
+    pub fn acquire_single_instance(mutex_name: &str) -> Option<SingleInstanceGuard> {
+        let mut wide: Vec<u16> = mutex_name.encode_utf16().collect();
+        wide.push(0);
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+            if handle.is_null() {
+                return Some(SingleInstanceGuard {
+                    handle: std::ptr::null_mut(),
+                });
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                focus_existing_app_window();
+                return None;
+            }
+            Some(SingleInstanceGuard { handle })
+        }
+    }
+
+    struct AppWindowSearch {
+        self_pid: u32,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_app_window_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let state = &mut *(lparam as *mut AppWindowSearch);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == state.self_pid {
+            return 1;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return 1;
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let written = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if written <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&buf[..written as usize]);
+        if title.contains("Workspace Manager") {
+            state.found = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    fn focus_existing_app_window() {
+        unsafe {
+            let mut search = AppWindowSearch {
+                self_pid: GetCurrentProcessId(),
+                found: std::ptr::null_mut(),
+            };
+            EnumWindows(
+                Some(enum_app_window_proc),
+                (&mut search as *mut AppWindowSearch) as LPARAM,
+            );
+            if !search.found.is_null() {
+                let target = search.found;
+                AllowSetForegroundWindow(ASFW_ANY);
+                if IsIconic(target) != 0 {
+                    ShowWindow(target, SW_RESTORE);
+                }
+                BringWindowToTop(target);
+                SetForegroundWindow(target);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod imp {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    pub struct SingleInstanceGuard {
+        lock_path: PathBuf,
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.lock_path);
+        }
+    }
+
+    fn is_pid_running(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    pub fn acquire_single_instance(mutex_name: &str) -> Option<SingleInstanceGuard> {
+        let safe_name: String = mutex_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let home = std::env::var("LATCH_HOME_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".latch")))
+            .unwrap_or_else(std::env::temp_dir);
+        let _ = fs::create_dir_all(&home);
+        let lock_path = home.join(format!("{safe_name}.lock"));
+
+        if let Ok(existing) = fs::read_to_string(&lock_path) {
+            if let Ok(pid) = existing.trim().parse::<u32>() {
+                if pid != std::process::id() && is_pid_running(pid) {
+                    return None;
+                }
+            }
+            let _ = fs::remove_file(&lock_path);
+        }
+        let _ = fs::write(&lock_path, std::process::id().to_string());
+        Some(SingleInstanceGuard { lock_path })
+    }
+
+    pub fn configure_toast_window(_hwnd_raw: isize) {}
+    pub fn position_toast_bottom_right(
+        _hwnd_raw: isize,
+        _width_logical: f64,
+        _height_logical: f64,
+        _scale_factor: f64,
+    ) {
+    }
+    pub fn hide_toast_window(_hwnd_raw: isize) {}
+    pub fn primary_work_area() -> (i32, i32, i32, i32) {
+        (0, 0, 1280, 720)
+    }
+
+    pub fn focus_browser_window(browser_process: &str, tab_title: &str, _platform: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let app = if browser_process.to_ascii_lowercase().contains("edge") {
+                "Microsoft Edge"
+            } else if browser_process.to_ascii_lowercase().contains("brave") {
+                "Brave Browser"
+            } else {
+                "Google Chrome"
+            };
+            let script = format!("tell application \"{app}\" to activate");
+            let _ = tab_title;
+            return Command::new("osascript")
+                .args(["-e", &script])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let needle = if !tab_title.trim().is_empty() {
+                tab_title.trim()
+            } else if !browser_process.trim().is_empty() {
+                browser_process.trim()
+            } else {
+                "Chrome"
+            };
+            if Command::new("wmctrl")
+                .args(["-a", needle])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            Command::new("xdotool")
+                .args(["search", "--name", needle, "windowactivate"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+    }
+}
+
+pub use imp::{
+    acquire_single_instance, configure_toast_window, focus_browser_window, hide_toast_window,
+    position_toast_bottom_right, primary_work_area, SingleInstanceGuard,
+};

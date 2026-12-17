@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Latch Chat Notifier</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="header">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="Latch" class="logo" />
+        <div>
+          <div class="title">Latch Notifier</div>
+          <div class="subtitle">Gemini · Claude · ChatGPT</div>
+        </div>
+      </div>
+      <label class="switch" title="Enable / pause notifications">
+        <input id="chkEnabled" type="checkbox" />
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <section class="group">
+      <label class="row">
+        <div>
+          <div class="row-title">Desktop Toast Notification</div>
+          <div class="row-sub">Uses Latch always-on-top toast (click to jump to tab)</div>
+        </div>
+        <input id="chkDesktop" type="checkbox" class="chk" />
+      </label>
+
+      <label class="row">
+        <div>
+          <div class="row-title">Sound Alert</div>
+          <div class="row-sub">Plays even when your chat is in a background tab</div>
+        </div>
+        <input id="chkSound" type="checkbox" class="chk" />
+      </label>
+
+      <div class="row row-col">
+        <div class="row-top">
+          <span class="row-title">Approval Sound</span>
+          <span id="volumeLabel" class="mono">65%</span>
+        </div>
+        <div class="controls-inline">
+          <select id="selPreset" class="select">
+            <option value="marimba">Marimba (Warm Wood)</option>
+            <option value="cadence">Cadence (Soft Chord)</option>
+            <option value="kalimba">Kalimba (Thumb Pluck)</option>
+            <option value="ripple">Ripple (Deep Drop)</option>
+            <option value="bowl">Bowl (Warm Hum)</option>
+          </select>
+          <input id="rngVolume" type="range" min="10" max="100" step="5" value="65" class="range" />
+        </div>
+      </div>
+
+      <div class="row row-col">
+        <div class="row-top">
+          <span class="row-title">Response Finished Sound</span>
+        </div>
+        <div class="controls-inline">
+          <select id="selDonePreset" class="select" style="width: 100%;">
+            <option value="cadence">Cadence (Soft Chord · Default)</option>
+            <option value="marimba">Marimba (Warm Wood)</option>
+            <option value="kalimba">Kalimba (Thumb Pluck)</option>
+            <option value="ripple">Ripple (Deep Drop)</option>
+            <option value="bowl">Bowl (Warm Hum)</option>
+          </select>
+        </div>
+      </div>
+    </section>
+
+    <section class="group">
+      <label class="row">
+        <div>
+          <div class="row-title">Only When Unfocused</div>
+          <div class="row-sub">Stay quiet while you're looking at the active chat tab</div>
+        </div>
+        <input id="chkOnlyUnfocused" type="checkbox" class="chk" />
+      </label>
+
+      <label class="row">
+        <div>
+          <div class="row-title">Also Alert When Response Finishes</div>
+          <div class="row-sub">Soft chord after long AI responses finish streaming</div>
+        </div>
+        <input id="chkResponseDone" type="checkbox" class="chk" />
+      </label>
+    </section>
+
+    <div class="actions">
+      <button id="btnTest" type="button" class="btn-primary">Test Approval</button>
+      <button id="btnTestDone" type="button" class="btn-secondary">Test Finished</button>
+    </div>
+
+    <div id="fallbackNote" class="fallback-note hidden">
+      <div id="fallbackNoteText">
+        Latch Desktop Toast not detected yet — start or restart Latch so toasts bypass Windows/Chrome banners.
+      </div>
+      <div class="fallback-actions">
+        <button id="btnReloadExt" type="button" class="btn-inline hidden">Reload Extension</button>
+        <button id="btnRetryDesktop" type="button" class="btn-inline hidden">Retry</button>
+      </div>
+    </div>
+
+    <details class="group" id="diagnostics">
+      <summary class="row-title" style="padding:10px;cursor:pointer;">Notification Diagnostics</summary>
+      <div class="row-sub" id="diagSummary" style="padding:0 10px 8px;white-space:pre-line;">Loading...</div>
+      <div id="diagEvents" style="max-height:180px;overflow:auto;padding:0 10px 8px;font-size:11px;"></div>
+      <button id="btnRefreshDiag" type="button" class="btn-inline" style="margin:0 10px 10px;">Refresh</button>
+    </details>
+    <footer class="footer">
+      <div class="stats-wrap">
+        <span id="statsText">Watching Gemini, Claude &amp; ChatGPT</span>
+        <button id="btnResetStats" type="button" class="btn-link hidden" title="Reset today's alert count">Reset</button>
+      </div>
+      <span id="desktopBadge" class="badge-safe">Checking…</span>
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

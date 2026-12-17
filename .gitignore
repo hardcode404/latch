@@ -1,0 +1,25 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# Packaged binaries & executables
+dist/
+*.exe
+*.dll
+cloudflared
+cloudflared.exe
+
+# Logs & temp
+*.log
+*.tmp
+
+# OS specific
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Environment & local notes
+.env
+.env.local
+*.local.md
+.claude/

@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/latch-protocol",
+  "crates/latch-core",
+  "crates/latch-mcp",
+  "crates/latch-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "io-std", "process"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+futures-core = "0.3"
+if-addrs = "0.16"
+scrypt = { version = "0.12", default-features = false }
+wry = "0.58"
+tao = "0.38"
+tray-icon = { version = "0.28", default-features = false }
+rfd = { version = "0.18", default-features = false }
+arboard = "3"
+base64 = "0.23"
+getrandom = "0.3"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "charset"] }
+url = "2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_Graphics_Gdi",
+  "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,1682 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#0B0E14" />
+  <link rel="icon" type="image/png" href="/icon.png" />
+  <link rel="apple-touch-icon" href="/icon.png" />
+  <title>Latch — Mobile Control</title>
+  <style>
+    :root {
+      --bg: #0B0E14;
+      --surface: #121722;
+      --surface-2: #181F2E;
+      --border: #252E42;
+      --text: #F1F5F9;
+      --text-2: #CBD5E1;
+      --muted: #8B97B1;
+      --accent: #6366F1;
+      --accent-soft: rgba(99, 102, 241, 0.14);
+      --accent-border: rgba(99, 102, 241, 0.36);
+      --green: #10B981;
+      --green-soft: rgba(16, 185, 129, 0.14);
+      --green-border: rgba(16, 185, 129, 0.35);
+      --amber: #F59E0B;
+      --amber-soft: rgba(245, 158, 11, 0.15);
+      --amber-border: rgba(245, 158, 11, 0.38);
+      --red: #F87171;
+      --red-soft: rgba(248, 113, 113, 0.14);
+      --red-border: rgba(248, 113, 113, 0.36);
+      --radius: 12px;
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+      --safe-top: env(safe-area-inset-top, 0px);
+    }
+    html[data-theme="light"] {
+      --bg: #F4F6FA;
+      --surface: #FFFFFF;
+      --surface-2: #EEF2F7;
+      --border: #DCE3EE;
+      --text: #0F172A;
+      --text-2: #334155;
+      --muted: #64748B;
+      --accent: #4F46E5;
+      --accent-soft: rgba(79, 70, 229, 0.1);
+      --accent-border: rgba(79, 70, 229, 0.3);
+      --green: #059669;
+      --green-soft: rgba(5, 150, 105, 0.1);
+      --green-border: rgba(5, 150, 105, 0.3);
+      --amber: #D97706;
+      --amber-soft: rgba(217, 119, 6, 0.12);
+      --amber-border: rgba(217, 119, 6, 0.32);
+      --red: #DC2626;
+      --red-soft: rgba(220, 38, 38, 0.1);
+      --red-border: rgba(220, 38, 38, 0.3);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      font-size: 14px;
+      line-height: 1.45;
+      overflow-x: hidden;
+    }
+    .hidden { display: none !important; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Login View */
+    .login-wrap {
+      min-height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: calc(20px + var(--safe-top)) 18px calc(24px + var(--safe-bottom));
+    }
+    .login-card {
+      width: 100%;
+      max-width: 390px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 26px 22px;
+      box-shadow: 0 20px 48px rgba(0, 0, 0, 0.28);
+    }
+    .login-brand {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 10px;
+      margin-bottom: 22px;
+    }
+    .login-brand img { width: 56px; height: 56px; border-radius: 14px; }
+    .login-brand h1 { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+    .login-brand p { font-size: 13px; color: var(--muted); }
+    .field-label { display: block; font-size: 11.5px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
+    .input-wrap { position: relative; display: flex; align-items: center; }
+    .text-input, .select-input {
+      width: 100%;
+      min-height: 44px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 15px;
+      outline: none;
+    }
+    .text-input:focus, .select-input:focus { border-color: var(--accent); }
+    .text-input.has-eye { padding-right: 44px; }
+    .eye-btn {
+      position: absolute;
+      right: 4px;
+      width: 38px;
+      height: 38px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .login-error {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--red-soft);
+      border: 1px solid var(--red-border);
+      color: var(--red);
+      font-size: 13px;
+    }
+    .login-note {
+      margin-top: 14px;
+      text-align: center;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    /* Buttons */
+    .btn {
+      min-height: 44px;
+      padding: 0 14px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      font-size: 14px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      cursor: pointer;
+      transition: opacity 0.14s, transform 0.08s;
+      white-space: nowrap;
+    }
+    .btn:active { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.45; pointer-events: none; }
+    .btn-block { width: 100%; }
+    .btn-sm { min-height: 36px; padding: 0 11px; font-size: 12.5px; border-radius: 8px; }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-secondary { background: var(--surface-2); color: var(--text); border-color: var(--border); }
+    .btn-green { background: var(--green); color: #fff; }
+    .btn-amber { background: var(--amber-soft); color: var(--amber); border-color: var(--amber-border); }
+    .btn-danger { background: var(--red); color: #fff; }
+    .btn-danger-outline { background: var(--red-soft); color: var(--red); border-color: var(--red-border); }
+    .icon-btn {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text-2);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    /* App Shell */
+    .app-shell {
+      min-height: 100%;
+      display: flex;
+      flex-direction: column;
+      max-width: 820px;
+      margin: 0 auto;
+    }
+    .top-bar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: calc(10px + var(--safe-top)) 14px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .top-left { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+    .top-left img { width: 28px; height: 28px; border-radius: 7px; flex-shrink: 0; }
+    .inst-select {
+      min-height: 36px;
+      max-width: 100%;
+      padding: 4px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 600;
+      min-width: 0;
+      flex: 1;
+    }
+    .top-right { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+    .sse-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
+    .sse-dot.offline { background: var(--amber); }
+
+    /* Main Content */
+    .main-scroll {
+      flex: 1;
+      padding: 14px 14px calc(84px + var(--safe-bottom));
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .tab-pane {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    /* Fixed-height live activity bar (prevents vertical layout shift between active & idle) */
+    .activity-bar {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+      min-width: 0;
+      max-width: 100%;
+    }
+    .activity-bar.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+    }
+    .activity-bar-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    /* Cards */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .card-title { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+    .muted { color: var(--muted); font-size: 12.5px; }
+
+    /* Status Pill */
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+    }
+    .status-pill.online { background: var(--green-soft); border-color: var(--green-border); color: var(--green); }
+    .status-pill.connecting { background: var(--amber-soft); border-color: var(--amber-border); color: var(--amber); }
+    .status-pill.error { background: var(--red-soft); border-color: var(--red-border); color: var(--red); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+
+    /* Approval Banner */
+    .approval-card {
+      background: var(--amber-soft);
+      border: 1px solid var(--amber-border);
+      border-radius: var(--radius);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .approval-badge { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--amber); }
+    .approval-detail {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 10px;
+      font-size: 12.5px;
+      word-break: break-word;
+      color: var(--text);
+    }
+    .btn-row { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+    .btn-row-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .flex-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    /* Chips & Folder Tags */
+    .chip-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text-2);
+      max-width: 100%;
+    }
+    .chip-id { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); font-weight: 700; font-size: 11px; }
+    .chip-pin { background: var(--green-soft); border-color: var(--green-border); color: var(--green); font-weight: 600; font-size: 11px; }
+    .chip-ctx { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--border); font-size: 11.5px; }
+    .chip-ctx.warn { background: var(--amber-soft); border-color: var(--amber-border); color: var(--amber); }
+    .chip-ctx.urgent { background: var(--red-soft); border-color: var(--red-border); color: var(--red); }
+    .ctx-bar { width: 34px; height: 4px; border-radius: 999px; background: var(--bg); overflow: hidden; display: inline-block; }
+    .ctx-bar-fill { display: block; height: 100%; background: var(--accent); }
+    .chip-ctx.warn .ctx-bar-fill { background: var(--amber); }
+    .chip-ctx.urgent .ctx-bar-fill { background: var(--red); }
+
+    .code-box {
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text-2);
+      word-break: break-all;
+    }
+
+    /* Conversations */
+    .conv-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .conv-summary { font-size: 12.5px; color: var(--text-2); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+
+    /* Commands & Logs */
+    .cmd-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .cmd-pre {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-size: 11.5px;
+      max-height: 220px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--text-2);
+    }
+    .log-list { display: flex; flex-direction: column; gap: 6px; }
+    .log-row {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 8px 10px;
+      font-size: 12px;
+      word-break: break-word;
+    }
+    .log-row.error { border-color: var(--red-border); background: var(--red-soft); }
+    .log-row.warn { border-color: var(--amber-border); background: var(--amber-soft); }
+
+    /* Bottom Navigation */
+    .bottom-nav {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 30;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      padding: 6px 8px calc(6px + var(--safe-bottom));
+      display: flex;
+      justify-content: center;
+    }
+    .bottom-nav-inner {
+      width: 100%;
+      max-width: 820px;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+    }
+    .nav-btn {
+      position: relative;
+      min-height: 50px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .nav-btn.active { color: var(--accent); background: var(--accent-soft); }
+    .nav-badge {
+      position: absolute;
+      top: 4px;
+      right: 16%;
+      min-width: 17px;
+      height: 17px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text-2);
+      font-size: 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    /* Sheet / Modal */
+    .sheet-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: rgba(0, 0, 0, 0.62);
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+    }
+    .sheet {
+      width: 100%;
+      max-width: 720px;
+      max-height: 86vh;
+      background: var(--surface);
+      border-top-left-radius: 18px;
+      border-top-right-radius: 18px;
+      border: 1px solid var(--border);
+      border-bottom: none;
+      display: flex;
+      flex-direction: column;
+      padding-bottom: var(--safe-bottom);
+    }
+    .sheet-head {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .sheet-body {
+      padding: 14px 16px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    /* Rendered Markdown Typography (matches desktop preview) */
+    .md-doc {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 13px;
+      line-height: 1.6;
+      color: var(--text-2);
+      overflow-wrap: anywhere;
+    }
+    .md-h1 { font-size: 16px; font-weight: 700; color: var(--text); margin: 2px 0 10px; letter-spacing: -0.02em; }
+    .md-h2 { font-size: 14px; font-weight: 700; color: var(--text); margin: 14px 0 7px; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
+    .md-h3 { font-size: 13px; font-weight: 600; color: var(--text); margin: 11px 0 5px; }
+    .md-h4 { font-size: 12.5px; font-weight: 600; color: var(--text-2); margin: 9px 0 4px; }
+    .md-p { margin: 0 0 8px; }
+    .md-doc code {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      color: var(--text);
+      word-break: break-all;
+    }
+    .md-pre {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin: 8px 0;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--text-2);
+    }
+    .md-pre code { background: transparent; border: none; padding: 0; color: inherit; word-break: normal; }
+    .md-list { padding-left: 18px; margin: 6px 0 10px; display: flex; flex-direction: column; gap: 4px; }
+    .md-task-list { list-style: none; padding-left: 2px; }
+    .md-task { display: flex; align-items: flex-start; gap: 7px; }
+    .md-task.done { color: var(--muted); text-decoration: line-through; }
+    .md-chk {
+      width: 15px;
+      height: 15px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      margin-top: 2px;
+      flex-shrink: 0;
+    }
+    .md-task.done .md-chk { background: var(--green-soft); border-color: var(--green-border); color: var(--green); }
+    .md-quote { border-left: 3px solid var(--accent); padding: 4px 10px; margin: 8px 0; background: var(--accent-soft); border-radius: 0 6px 6px 0; }
+    .md-hr { border: none; border-top: 1px solid var(--border); margin: 12px 0; }
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: calc(74px + var(--safe-bottom));
+      transform: translateX(-50%);
+      z-index: 70;
+      background: #1E293B;
+      color: #F8FAFC;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      padding: 10px 16px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 500;
+      max-width: 90vw;
+      text-align: center;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+    }
+    .empty-box {
+      background: var(--surface);
+      border: 1px dashed var(--border);
+      border-radius: var(--radius);
+      padding: 28px 16px;
+      text-align: center;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Login Screen -->
+  <section id="loginView" class="login-wrap hidden">
+    <form id="loginForm" class="login-card">
+      <div class="login-brand">
+        <img src="/icon.png" alt="Latch" />
+        <h1 id="loginBrandTitle">Latch</h1>
+        <p>LAN Mobile Control — Sign in to manage instances, approvals &amp; conversations</p>
+      </div>
+      <div>
+        <label class="field-label" for="loginPassword">Access Password</label>
+        <div class="input-wrap">
+          <input id="loginPassword" type="password" class="text-input has-eye" autocomplete="current-password" placeholder="Enter LAN Control password" required />
+          <button id="btnToggleLoginPwd" type="button" class="eye-btn" aria-label="Show password">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+          </button>
+        </div>
+      </div>
+      <div id="loginError" class="login-error hidden"></div>
+      <button id="btnLoginSubmit" type="submit" class="btn btn-primary btn-block" style="margin-top: 16px;">Sign In</button>
+      <p class="login-note">Automatically stays signed in on this device for 30 days.</p>
+    </form>
+  </section>
+
+  <!-- Authenticated Mobile Dashboard -->
+  <div id="appView" class="app-shell hidden">
+    <header class="top-bar">
+      <div class="top-left">
+        <img src="/icon.png" alt="Latch" />
+        <select id="instanceSelect" class="inst-select" aria-label="Select instance"></select>
+      </div>
+      <div class="top-right">
+        <span id="sseDot" class="sse-dot" title="Live connection"></span>
+        <button id="btnTheme" class="icon-btn" type="button" title="Toggle Light/Dark">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg>
+        </button>
+        <button id="btnLogout" class="icon-btn" type="button" title="Sign Out">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><polyline points="16 17 21 12 16 7"></polyline><line x1="21" y1="12" x2="9" y2="12"></line></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="main-scroll">
+      <!-- Pending Approvals (always pinned on top across all tabs) -->
+      <div id="approvalsWrap" class="hidden" style="display:flex; flex-direction:column; gap:10px;"></div>
+
+      <!-- Tab: Overview -->
+      <section id="tab-overview" class="tab-pane"></section>
+
+      <!-- Tab: Conversations -->
+      <section id="tab-chats" class="tab-pane hidden"></section>
+
+      <!-- Tab: Commands -->
+      <section id="tab-commands" class="tab-pane hidden"></section>
+
+      <!-- Tab: Logs -->
+      <section id="tab-logs" class="tab-pane hidden"></section>
+    </main>
+
+    <nav class="bottom-nav">
+      <div class="bottom-nav-inner">
+        <button class="nav-btn active" data-tab="overview" type="button">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
+          <span>Overview</span>
+        </button>
+        <button class="nav-btn" data-tab="chats" type="button">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
+          <span>Chats</span>
+          <span id="navBadgeChats" class="nav-badge">0</span>
+        </button>
+        <button class="nav-btn" data-tab="commands" type="button">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>
+          <span>Commands</span>
+          <span id="navBadgeCmds" class="nav-badge">0</span>
+        </button>
+        <button class="nav-btn" data-tab="logs" type="button">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
+          <span>Logs</span>
+          <span id="navBadgeLogs" class="nav-badge">0</span>
+        </button>
+      </div>
+    </nav>
+  </div>
+
+  <!-- Conversation Detail Sheet -->
+  <div id="convSheet" class="sheet-backdrop hidden">
+    <div class="sheet">
+      <div class="sheet-head">
+        <div style="min-width:0;">
+          <div id="sheetTitle" class="card-title" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">Conversation</div>
+          <div id="sheetSub" class="muted mono"></div>
+        </div>
+        <button id="btnCloseSheet" type="button" class="btn btn-secondary btn-sm">Close</button>
+      </div>
+      <div id="sheetBody" class="sheet-body"></div>
+    </div>
+  </div>
+
+  <!-- Confirm Action Sheet -->
+  <div id="confirmSheet" class="sheet-backdrop hidden">
+    <div class="sheet">
+      <div class="sheet-head">
+        <div id="confirmTitle" class="card-title">Confirm Action</div>
+      </div>
+      <div class="sheet-body">
+        <p id="confirmMsg" style="color: var(--text-2);"></p>
+        <div class="btn-row" style="margin-top: 6px;">
+          <button id="btnConfirmCancel" type="button" class="btn btn-secondary">Cancel</button>
+          <button id="btnConfirmOk" type="button" class="btn btn-danger">Confirm</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/md-diff.js"></script>
+  <script>
+    'use strict';
+
+    const state = {
+      authenticated: false,
+      instances: [],
+      selectedId: null,
+      activeTab: 'overview',
+      chatFolderFilter: 'all',
+      cmdFolderFilter: 'all',
+      logFilter: 'all',
+      showToken: false,
+      settings: { brandTitle: 'Latch', theme: 'dark', contextBudgetTokens: 512000, contextWarnPct: 70, contextUrgentPct: 90 },
+      session: null,
+      sse: null,
+      pendingConfirm: null
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function esc(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function folderLabel(p) {
+      const clean = String(p || '').replace(/[\\/]+$/, '');
+      if (clean.toLowerCase() === 'all') return 'All Folders';
+      const parts = clean.split(/[\\/]/);
+      return parts[parts.length - 1] || clean || 'Workspace';
+    }
+
+    function normalizePathKey(p) {
+      return String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    }
+
+    function resolveCommandOwnerFolder(inst, cmd) {
+      const folders = inst && Array.isArray(inst.folders) && inst.folders.length
+        ? inst.folders
+        : (inst && inst.projectDir ? [inst.projectDir] : []);
+      const normCwd = normalizePathKey(cmd && cmd.cwd);
+      if (!normCwd) return (inst && inst.projectDir) || folders[0] || '';
+      let best = '';
+      let bestLen = -1;
+      for (const f of folders) {
+        const nf = normalizePathKey(f);
+        if (!nf) continue;
+        if ((normCwd === nf || normCwd.startsWith(`${nf}/`)) && nf.length > bestLen) {
+          best = f;
+          bestLen = nf.length;
+        }
+      }
+      return best || (inst && inst.projectDir) || folders[0] || '';
+    }
+
+    function commandMatchesFolderFilter(inst, cmd, folderFilter) {
+      if (!folderFilter || String(folderFilter).toLowerCase() === 'all') return true;
+      const target = normalizePathKey(folderFilter);
+      if (!target) return true;
+      const owner = resolveCommandOwnerFolder(inst, cmd);
+      if (normalizePathKey(owner) === target) return true;
+      const normCwd = normalizePathKey(cmd && cmd.cwd);
+      return Boolean(normCwd && (normCwd === target || normCwd.startsWith(`${target}/`)));
+    }
+
+    function fmtTokens(n) {
+      const v = Number(n) || 0;
+      if (v >= 1000000) return `${(v / 1000000).toFixed(1)}M`;
+      if (v >= 1000) return `${Math.round(v / 1000)}k`;
+      return String(v);
+    }
+
+    function fmtTime(ts) {
+      if (!ts) return '—';
+      try { return new Date(ts).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }); }
+      catch (e) { return '—'; }
+    }
+
+    function maskUrl(url) {
+      return String(url || '').replace(/([?&]token=)([^&]+)/i, '$1••••••••••••');
+    }
+
+    let toastTimer = null;
+    function showToast(msg) {
+      const t = $('toast');
+      t.textContent = msg;
+      t.classList.remove('hidden');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => t.classList.add('hidden'), 2400);
+    }
+
+    // Bulletproof clipboard helper (works over plain LAN HTTP on iOS/Android too)
+    async function copyText(text) {
+      const str = String(text || '');
+      if (!str) return false;
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(str);
+          return true;
+        }
+      } catch (e) {}
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = str;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, str.length);
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return ok;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function applyTheme(theme) {
+      const resolved = theme === 'light' ? 'light' : 'dark';
+      document.documentElement.dataset.theme = resolved;
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) meta.setAttribute('content', resolved === 'light' ? '#F4F6FA' : '#0B0E14');
+      try { localStorage.setItem('latch_mobile_theme', resolved); } catch (e) {}
+    }
+
+    async function api(url, opts = {}) {
+      const headers = { ...(opts.headers || {}) };
+      if (opts.method === 'POST' && !headers['Content-Type']) {
+        headers['Content-Type'] = 'application/json';
+      }
+      const res = await fetch(url, { credentials: 'same-origin', ...opts, headers });
+      if (res.status === 401 && url !== '/api/auth/login') {
+        handleLoggedOut();
+        throw new Error('Session expired. Please sign in again.');
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+      return data;
+    }
+
+    function openConfirm(title, msg, onConfirm) {
+      state.pendingConfirm = onConfirm;
+      $('confirmTitle').textContent = title;
+      $('confirmMsg').textContent = msg;
+      $('confirmSheet').classList.remove('hidden');
+    }
+
+    $('btnConfirmCancel').onclick = () => {
+      state.pendingConfirm = null;
+      $('confirmSheet').classList.add('hidden');
+    };
+    $('btnConfirmOk').onclick = async () => {
+      const fn = state.pendingConfirm;
+      state.pendingConfirm = null;
+      $('confirmSheet').classList.add('hidden');
+      if (fn) {
+        try { await fn(); } catch (err) { showToast(err.message || 'Action failed'); }
+      }
+    };
+    $('btnCloseSheet').onclick = () => $('convSheet').classList.add('hidden');
+    $('convSheet').onclick = (e) => { if (e.target === $('convSheet')) $('convSheet').classList.add('hidden'); };
+    $('confirmSheet').onclick = (e) => { if (e.target === $('confirmSheet')) $('confirmSheet').classList.add('hidden'); };
+
+    function getSelectedInstance() {
+      return state.instances.find((i) => i.id === state.selectedId) || state.instances[0] || null;
+    }
+
+    function getPinnedSet(inst) {
+      const set = new Set();
+      if (inst && Array.isArray(inst.pinnedConversationIds)) {
+        for (const id of inst.pinnedConversationIds) if (id) set.add(String(id));
+      }
+      if (inst && inst.pinnedConversationId) set.add(String(inst.pinnedConversationId));
+      return set;
+    }
+
+    let renderRaf = null;
+    function scheduleRenderAll() {
+      if (renderRaf !== null) return;
+      renderRaf = window.requestAnimationFrame(() => {
+        renderRaf = null;
+        renderAll();
+      });
+    }
+
+    function renderActiveTab(inst) {
+      if (state.activeTab === 'overview') renderOverview(inst);
+      else if (state.activeTab === 'chats') renderChats(inst);
+      else if (state.activeTab === 'commands') renderCommands(inst);
+      else if (state.activeTab === 'logs') renderLogs(inst);
+    }
+
+    function renderAll() {
+      const sel = $('instanceSelect');
+      if (!state.instances.length) {
+        sel.innerHTML = '<option value="">No Instances</option>';
+      } else {
+        if (!state.instances.some((i) => i.id === state.selectedId)) {
+          state.selectedId = state.instances[0].id;
+        }
+        sel.innerHTML = state.instances.map((i) => {
+          const online = i.serverStatus === 'online' && i.tunnelStatus === 'online';
+          return `<option value="${esc(i.id)}" ${i.id === state.selectedId ? 'selected' : ''}>${online ? '● ' : '○ '}${esc(i.name)} (:${i.port})</option>`;
+        }).join('');
+      }
+
+      const inst = getSelectedInstance();
+      renderApprovals();
+      renderActiveTab(inst);
+
+      $('navBadgeChats').textContent = String(inst && Array.isArray(inst.conversations) ? inst.conversations.length : 0);
+      $('navBadgeCmds').textContent = String(inst && Array.isArray(inst.commands) ? inst.commands.length : 0);
+      $('navBadgeLogs').textContent = String(inst && Array.isArray(inst.logs) ? inst.logs.length : 0);
+    }
+
+    function renderApprovals() {
+      const wrap = $('approvalsWrap');
+      const items = [];
+      for (const inst of state.instances) {
+        for (const a of (inst.approvals || [])) {
+          items.push({ inst, a });
+        }
+      }
+      if (!items.length) {
+        wrap.classList.add('hidden');
+        wrap.innerHTML = '';
+        return;
+      }
+      wrap.classList.remove('hidden');
+      wrap.innerHTML = items.map(({ inst, a }) => `
+        <div class="approval-card">
+          <div class="card-head">
+            <span class="approval-badge">Approval Required · ${esc(inst.name)}</span>
+            <span class="muted">${esc(a.action || 'Action')}</span>
+          </div>
+          <div class="approval-detail mono">${esc(a.detail || '')}</div>
+          ${a.reason ? `<div class="muted">${esc(a.reason)}</div>` : ''}
+          <div class="${a.suggestedPrefix ? 'btn-row-3' : 'btn-row'}">
+            <button class="btn btn-green btn-sm act-appr-yes" data-inst="${esc(inst.id)}" data-aid="${esc(a.id)}">Approve</button>
+            ${a.suggestedPrefix ? `<button class="btn btn-amber btn-sm act-appr-always" data-inst="${esc(inst.id)}" data-aid="${esc(a.id)}" data-prefix="${esc(a.suggestedPrefix)}">Always Allow</button>` : ''}
+            <button class="btn btn-danger-outline btn-sm act-appr-no" data-inst="${esc(inst.id)}" data-aid="${esc(a.id)}">Deny</button>
+          </div>
+        </div>
+      `).join('');
+
+      wrap.querySelectorAll('.act-appr-yes').forEach((b) => {
+        b.onclick = async () => {
+          await api(`/api/instances/${encodeURIComponent(b.dataset.inst)}/approvals/${encodeURIComponent(b.dataset.aid)}`, {
+            method: 'POST', body: JSON.stringify({ approved: true })
+          });
+          showToast('Approved');
+        };
+      });
+      wrap.querySelectorAll('.act-appr-always').forEach((b) => {
+        b.onclick = async () => {
+          await api(`/api/instances/${encodeURIComponent(b.dataset.inst)}/approvals/${encodeURIComponent(b.dataset.aid)}`, {
+            method: 'POST', body: JSON.stringify({ approved: true, alwaysAllowPrefix: b.dataset.prefix })
+          });
+          showToast(`Always allowed: ${b.dataset.prefix}`);
+        };
+      });
+      wrap.querySelectorAll('.act-appr-no').forEach((b) => {
+        b.onclick = async () => {
+          await api(`/api/instances/${encodeURIComponent(b.dataset.inst)}/approvals/${encodeURIComponent(b.dataset.aid)}`, {
+            method: 'POST', body: JSON.stringify({ approved: false })
+          });
+          showToast('Denied');
+        };
+      });
+    }
+
+    function buildPowerCardHtml() {
+      return `
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">Host PC Power</span>
+            <span class="muted">LAN / App only</span>
+          </div>
+          <div class="btn-row-3">
+            <button id="mBtnPowerSleep" class="btn btn-secondary btn-sm" type="button">Sleep</button>
+            <button id="mBtnPowerHibernate" class="btn btn-secondary btn-sm" type="button">Hibernate</button>
+            <button id="mBtnPowerShutdown" class="btn btn-danger-outline btn-sm" type="button">Shut Down</button>
+          </div>
+        </div>
+      `;
+    }
+
+    function bindPowerCardButtons() {
+      const wire = (id, action, title, msg) => {
+        const btn = $(id);
+        if (!btn) return;
+        btn.onclick = () => {
+          openConfirm(title, msg, async () => {
+            const res = await api('/api/system/power', {
+              method: 'POST',
+              body: JSON.stringify({ action, confirm: true })
+            });
+            showToast(res && res.label ? `${res.label} triggered…` : 'Power command sent');
+          });
+        };
+      };
+      wire('mBtnPowerSleep', 'sleep', 'Sleep Host PC?', 'Put the host PC to sleep now? Latch and LAN access will pause until the PC wakes up.');
+      wire('mBtnPowerHibernate', 'hibernate', 'Hibernate Host PC?', 'Save the host PC session to disk and hibernate now?');
+      wire('mBtnPowerShutdown', 'shutdown', 'Shut Down Host PC?', 'Shut down the host PC in 3 seconds? Unsaved work on the PC may be lost.');
+    }
+
+    function renderOverview(inst) {
+      const sec = $('tab-overview');
+      if (!inst) {
+        sec.innerHTML = `<div class="empty-box">No instances configured on the host PC yet.</div>${buildPowerCardHtml()}`;
+        bindPowerCardButtons();
+        return;
+      }
+      const isRunning = inst.serverStatus !== 'stopped' || inst.tunnelStatus !== 'stopped';
+      const isOnline = inst.serverStatus === 'online' && inst.tunnelStatus === 'online';
+      const isErr = inst.serverStatus === 'error' || inst.tunnelStatus === 'error';
+      const pillClass = isOnline ? 'online' : isErr ? 'error' : isRunning ? 'connecting' : '';
+      const statusText = isOnline ? 'Server Online · Tunnel Online' : !isRunning ? 'Offline' : `Server: ${inst.serverStatus} · Tunnel: ${inst.tunnelStatus}`;
+      const isTs = inst.tunnelProvider === 'tailscale';
+      const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir];
+      const act = inst.liveActivity;
+      const showAct = act && act.active && (Date.now() - (act.ts || 0) < 120000);
+      const sessExp = state.session && state.session.expiresAt ? fmtTime(state.session.expiresAt) : '';
+
+      sec.innerHTML = `
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">${esc(inst.name)}</div>
+              <div class="muted mono">Port :${inst.port} · ${isTs ? 'Tailscale Funnel' : 'Cloudflare Tunnel'}</div>
+            </div>
+            <span class="status-pill ${pillClass}"><span class="dot"></span><span>${esc(statusText)}</span></span>
+          </div>
+
+          <div class="activity-bar ${showAct ? 'active' : 'idle'}" title="${esc(showAct ? `Running ${act.tool}${act.detail ? `: ${act.detail}` : ''}` : 'Idle')}">
+            <span class="dot"></span>
+            <span class="activity-bar-text">${showAct ? `Running ${esc(act.tool)}${act.detail ? `: ${esc(act.detail)}` : ''}` : 'Idle'}</span>
+          </div>
+
+          <div class="btn-row">
+            <button id="mBtnRun" class="btn ${isRunning ? 'btn-danger-outline' : 'btn-green'}">${isRunning ? 'Stop Instance' : 'Start Instance'}</button>
+            <button id="mBtnResync" class="btn btn-secondary" ${isRunning ? '' : 'disabled'}>${isTs ? 'Re-sync Funnel' : 'New Link'}</button>
+          </div>
+          <button id="mBtnCopyUrl" class="btn btn-primary btn-block" ${inst.mcpUrl ? '' : 'disabled'}>Copy MCP Endpoint URL</button>
+
+          <div>
+            <span class="field-label">MCP Endpoint</span>
+            <div class="code-box mono">${esc(inst.mcpUrl ? maskUrl(inst.mcpUrl) : 'Waiting for tunnel URL…')}</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">Active Folders (${folders.length})</span>
+            <span class="muted">All active simultaneously</span>
+          </div>
+          <div class="chip-wrap">
+            ${folders.map((f) => `<span class="chip" title="${esc(f)}"><span style="width:6px;height:6px;border-radius:50%;background:var(--green);"></span>${esc(folderLabel(f))}</span>`).join('')}
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Security &amp; Controls</div>
+          <div>
+            <label class="field-label" for="mApprovalMode">Approval Mode</label>
+            <select id="mApprovalMode" class="select-input">
+              <option value="default" ${inst.approvalMode === 'default' ? 'selected' : ''}>Default (Ask deletes/risky)</option>
+              <option value="auto" ${inst.approvalMode === 'auto' ? 'selected' : ''}>Auto (Ask if not undoable)</option>
+              <option value="review" ${inst.approvalMode === 'review' ? 'selected' : ''}>Review (Ask every edit)</option>
+              <option value="turbo" ${inst.approvalMode === 'turbo' ? 'selected' : ''}>Turbo (Auto-approve all)</option>
+            </select>
+          </div>
+
+          <div>
+            <span class="field-label">Auth Token</span>
+            <div class="code-box mono" style="margin-bottom:8px;">${esc(state.showToken ? inst.authToken : '•••••••••••••••••��••••••')}</div>
+            <div class="btn-row-3">
+              <button id="mBtnToggleTok" class="btn btn-secondary btn-sm">${state.showToken ? 'Hide' : 'Reveal'}</button>
+              <button id="mBtnCopyTok" class="btn btn-secondary btn-sm">Copy</button>
+              <button id="mBtnRegenTok" class="btn btn-danger-outline btn-sm">Regenerate</button>
+            </div>
+          </div>
+
+          ${isTs ? `
+            <div style="border-top:1px solid var(--border); padding-top:12px;">
+              <span class="field-label">Tailscale Hostname</span>
+              <button id="mBtnRotateTs" class="btn btn-secondary btn-block btn-sm">Rotate Tailscale Hostname (latch-xxxxxx)</button>
+            </div>
+          ` : ''}
+          ${sessExp ? `<div class="muted" style="text-align:center;">Mobile session valid until ${esc(sessExp)}</div>` : ''}
+        </div>
+
+        ${buildPowerCardHtml()}
+      `;
+
+      $('mBtnRun').onclick = async () => {
+        try {
+          await api(`/api/instances/${encodeURIComponent(inst.id)}/${isRunning ? 'stop' : 'start'}`, { method: 'POST', body: '{}' });
+          showToast(isRunning ? 'Stopping instance…' : 'Starting instance…');
+        } catch (err) { showToast(err.message); }
+      };
+      $('mBtnResync').onclick = async () => {
+        try {
+          await api(`/api/instances/${encodeURIComponent(inst.id)}/restart-tunnel`, { method: 'POST', body: '{}' });
+          showToast(isTs ? 'Re-syncing Tailscale…' : 'Refreshing Cloudflare tunnel…');
+        } catch (err) { showToast(err.message); }
+      };
+      $('mBtnCopyUrl').onclick = async () => {
+        const ok = await copyText(inst.mcpUrl);
+        showToast(ok ? 'MCP URL copied' : 'Copy failed — reveal & copy manually');
+      };
+      $('mApprovalMode').onchange = async (e) => {
+        try {
+          await api(`/api/instances/${encodeURIComponent(inst.id)}/approval-mode`, {
+            method: 'POST', body: JSON.stringify({ mode: e.target.value })
+          });
+          showToast(`Approval mode: ${e.target.value}`);
+        } catch (err) { showToast(err.message); }
+      };
+      $('mBtnToggleTok').onclick = () => { state.showToken = !state.showToken; renderOverview(inst); };
+      $('mBtnCopyTok').onclick = async () => {
+        const ok = await copyText(inst.authToken);
+        showToast(ok ? 'Auth token copied' : 'Copy failed');
+      };
+      $('mBtnRegenTok').onclick = () => {
+        openConfirm(
+          'Regenerate Auth Token?',
+          `Generate a new auth token for "${inst.name}"? Existing AI connectors will stop working until updated with the new MCP URL.`,
+          async () => {
+            const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/regenerate-token`, { method: 'POST', body: '{}' });
+            if (res.instance && res.instance.mcpUrl) await copyText(res.instance.mcpUrl);
+            showToast('Token regenerated & new MCP URL copied');
+          }
+        );
+      };
+      if ($('mBtnRotateTs')) {
+        $('mBtnRotateTs').onclick = () => {
+          openConfirm(
+            'Rotate Tailscale Hostname?',
+            'Change this PC\'s Tailscale MagicDNS prefix to a fresh random latch-xxxxxx name and re-sync Funnel?',
+            async () => {
+              showToast('Rotating Tailscale hostname…');
+              const res = await api('/api/tailscale/rotate-hostname', { method: 'POST', body: '{}' });
+              showToast(res.dnsName ? `Rotated to ${res.dnsName}` : 'Tailscale hostname rotated');
+            }
+          );
+        };
+      }
+      bindPowerCardButtons();
+    }
+
+    function renderChats(inst) {
+      const sec = $('tab-chats');
+      if (!inst) {
+        sec.innerHTML = '<div class="empty-box">No instance selected.</div>';
+        return;
+      }
+      const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir].filter(Boolean);
+      const allConvs = Array.isArray(inst.conversations) ? inst.conversations : [];
+
+      if (state.chatFolderFilter !== 'all' && !folders.some((f) => f.toLowerCase() === state.chatFolderFilter.toLowerCase())) {
+        state.chatFolderFilter = 'all';
+      }
+
+      const pinnedSet = getPinnedSet(inst);
+      const filteredConvs = allConvs
+        .filter((c) => {
+          if (state.chatFolderFilter === 'all') return true;
+          const cf = String(c.folder || inst.projectDir || '').toLowerCase();
+          return cf === 'all' || cf === state.chatFolderFilter.toLowerCase();
+        })
+        .sort((a, b) => {
+          const aPin = pinnedSet.has(a.id) ? 1 : 0;
+          const bPin = pinnedSet.has(b.id) ? 1 : 0;
+          if (aPin !== bPin) return bPin - aPin;
+          return (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0);
+        });
+
+      const budget = state.settings.contextBudgetTokens ?? 512000;
+      const warnR = (state.settings.contextWarnPct || 70) / 100;
+      const urgentR = (state.settings.contextUrgentPct || 90) / 100;
+
+      const folderSelectHtml = folders.length > 0 ? `
+        <div class="card" style="padding:10px 12px; gap:6px;">
+          <label class="field-label" for="mChatFolderSelect" style="margin-bottom:0;">Workspace Folder</label>
+          <select id="mChatFolderSelect" class="select-input">
+            <option value="all" ${state.chatFolderFilter === 'all' ? 'selected' : ''}>All Folders (${allConvs.length})</option>
+            ${folders.map((f) => {
+              const count = allConvs.filter((c) => {
+                const cf = String(c.folder || inst.projectDir || '').toLowerCase();
+                return cf === 'all' || cf === f.toLowerCase();
+              }).length;
+              const sel = state.chatFolderFilter !== 'all' && state.chatFolderFilter.toLowerCase() === f.toLowerCase();
+              return `<option value="${esc(f)}" ${sel ? 'selected' : ''}>${esc(folderLabel(f))} (${count})</option>`;
+            }).join('')}
+          </select>
+        </div>
+      ` : '';
+
+      const convListHtml = filteredConvs.length ? filteredConvs.map((conv) => {
+        const isPinned = pinnedSet.has(conv.id);
+        const rid = /^(CONV|CTX)-[0-9A-Za-z]{4,}$/i.test(conv.id) ? conv.id : (conv.latestShortId || conv.id);
+        const tokens = (conv.contextUsage && Number(conv.contextUsage.tokens)) || 0;
+        const ratio = budget > 0 ? Math.min(1, tokens / budget) : 0;
+        const lvl = budget > 0 && ratio >= urgentR ? 'urgent' : (budget > 0 && ratio >= warnR ? 'warn' : '');
+        const pct = budget > 0 ? Math.max(tokens > 0 ? 6 : 0, Math.round(ratio * 100)) : 0;
+        const steps = Array.isArray(conv.steps) ? conv.steps : [];
+        return `
+          <article class="conv-item" data-conv="${esc(conv.id)}">
+            <div class="flex-row" style="justify-content:space-between;">
+              <div class="flex-row" style="gap:6px;">
+                <span class="chip chip-id mono">${esc(rid)}</span>
+                ${isPinned ? '<span class="chip chip-pin">Pinned</span>' : ''}
+                <span class="chip">${esc(folderLabel(conv.folder || inst.projectDir))}</span>
+              </div>
+              <span class="muted">${esc(fmtTime(conv.updatedAt || conv.createdAt))}</span>
+            </div>
+            <div class="card-title">${esc(conv.title || conv.id)}</div>
+            <div class="flex-row" style="justify-content:space-between;">
+              <span class="chip-ctx ${lvl} mono">
+                ${budget ? `<span class="ctx-bar"><span class="ctx-bar-fill" style="width:${pct}%"></span></span>` : ''}
+                <span>${esc(budget ? `${fmtTokens(tokens)} / ${fmtTokens(budget)}` : fmtTokens(tokens))}</span>
+              </span>
+              <span class="muted">${steps.length} edit${steps.length === 1 ? '' : 's'}</span>
+            </div>
+            ${conv.summaryPreview ? `<p class="conv-summary">${esc(conv.summaryPreview)}</p>` : ''}
+            <div class="btn-row-3">
+              <button class="btn btn-secondary btn-sm act-conv-view" data-id="${esc(conv.id)}">Inspect</button>
+              <button class="btn btn-secondary btn-sm act-conv-pin" data-id="${esc(conv.id)}" data-pinned="${isPinned ? '1' : '0'}">${isPinned ? 'Unpin' : 'Pin'}</button>
+              <button class="btn btn-primary btn-sm act-conv-copy" data-rid="${esc(rid)}" data-title="${esc(conv.title || conv.id)}">Copy ID</button>
+            </div>
+          </article>
+        `;
+      }).join('') : `<div class="empty-box">${allConvs.length ? 'No conversations in this folder yet.' : 'No conversations recorded for this instance yet.'}</div>`;
+
+      sec.innerHTML = `${folderSelectHtml}${convListHtml}`;
+
+      if ($('mChatFolderSelect')) {
+        $('mChatFolderSelect').onchange = (e) => {
+          state.chatFolderFilter = e.target.value || 'all';
+          renderChats(inst);
+        };
+      }
+
+      sec.querySelectorAll('.act-conv-pin').forEach((b) => {
+        b.onclick = async () => {
+          const nextPin = b.dataset.pinned !== '1';
+          await api(`/api/instances/${encodeURIComponent(inst.id)}/conversations/${encodeURIComponent(b.dataset.id)}/pin`, {
+            method: 'POST', body: JSON.stringify({ pinned: nextPin })
+          });
+          showToast(nextPin ? 'Pinned conversation' : 'Unpinned conversation');
+        };
+      });
+      sec.querySelectorAll('.act-conv-copy').forEach((b) => {
+        b.onclick = async () => {
+          const prompt = `Resume conversation ${b.dataset.rid} ("${b.dataset.title}") using Latch resume_context.`;
+          const ok = await copyText(prompt);
+          showToast(ok ? `Copied resume prompt (${b.dataset.rid})` : 'Copy failed');
+        };
+      });
+      sec.querySelectorAll('.act-conv-view').forEach((b) => {
+        b.onclick = () => openConvDetail(inst, b.dataset.id);
+      });
+    }
+
+    async function openConvDetail(inst, convId) {
+      const conv = (inst.conversations || []).find((c) => c.id === convId);
+      if (!conv) return;
+      $('sheetTitle').textContent = conv.title || conv.id;
+      $('sheetSub').textContent = `${conv.id} · ${folderLabel(conv.folder || inst.projectDir)}`;
+      $('sheetBody').innerHTML = '<div class="muted">Loading living memory…</div>';
+      $('convSheet').classList.remove('hidden');
+
+      try {
+        const data = await api(`/api/instances/${encodeURIComponent(inst.id)}/conversations/${encodeURIComponent(convId)}/context`);
+        const live = data.conversation || conv;
+        const steps = Array.isArray(live.steps) ? live.steps : [];
+        const activeSteps = steps.filter((s) => !s.reverted);
+        const plan = Array.isArray(live.plan) ? live.plan : [];
+
+        const mdText = data.content || live.summaryPreview || '_No saved living memory yet._';
+        const renderedMd = (window.LatchRender && typeof window.LatchRender.renderMarkdown === 'function')
+          ? `<div class="md-doc">${window.LatchRender.renderMarkdown(mdText)}</div>`
+          : `<pre class="md-pre mono">${esc(mdText)}</pre>`;
+        const renderedPlan = plan.length
+          ? ((window.LatchRender && typeof window.LatchRender.renderMarkdown === 'function')
+            ? `<div class="md-doc">${window.LatchRender.renderMarkdown(plan.map((p) => `- [${p.completed ? 'x' : ' '}] ${p.id}. ${p.task}`).join('\n'))}</div>`
+            : `<div class="code-box">${plan.map((p) => `${p.completed ? '☑' : '☐'} ${esc(p.id)}. ${esc(p.task)}`).join('<br>')}</div>`)
+          : '';
+
+        $('sheetBody').innerHTML = `
+          <div class="btn-row">
+            <button id="sBtnResetCtx" class="btn btn-secondary btn-sm">Reset Context Counter</button>
+            <button id="sBtnRollback" class="btn btn-danger-outline btn-sm" ${activeSteps.length ? '' : 'disabled'}>Rollback All (${activeSteps.length})</button>
+          </div>
+          ${plan.length ? `
+            <div>
+              <span class="field-label">Plan Checklist</span>
+              ${renderedPlan}
+            </div>
+          ` : ''}
+          <div>
+            <span class="field-label">Living Conversation Memory</span>
+            ${renderedMd}
+          </div>
+          ${steps.length ? `
+            <div>
+              <span class="field-label">File Changes (${activeSteps.length}/${steps.length})</span>
+              <div class="code-box mono">${steps.slice(-20).reverse().map((s) => `#${s.index} [${esc(s.op)}] ${esc(s.path || s.relPath)}${s.reverted ? ' (reverted)' : ''}`).join('<br>')}</div>
+            </div>
+          ` : ''}
+        `;
+
+        $('sBtnResetCtx').onclick = async () => {
+          await api(`/api/instances/${encodeURIComponent(inst.id)}/conversations/${encodeURIComponent(convId)}/reset-context`, { method: 'POST', body: '{}' });
+          showToast('Context counter reset to 0');
+        };
+        $('sBtnRollback').onclick = () => {
+          openConfirm('Rollback Conversation?', `Revert all ${activeSteps.length} file edit(s) in "${live.title || live.id}"?`, async () => {
+            const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/conversations/${encodeURIComponent(convId)}/rollback`, {
+              method: 'POST', body: JSON.stringify({ toStepIndex: 0 })
+            });
+            showToast(res.ok ? `Rolled back ${res.revertedCount} step(s)` : (res.error || 'Rollback failed'));
+            $('convSheet').classList.add('hidden');
+          });
+        };
+      } catch (err) {
+        $('sheetBody').innerHTML = `<div class="login-error">${esc(err.message)}</div>`;
+      }
+    }
+
+    function renderCommands(inst) {
+      const sec = $('tab-commands');
+      if (!inst) {
+        sec.innerHTML = '<div class="empty-box">No instance selected.</div>';
+        return;
+      }
+      const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir].filter(Boolean);
+      const allCmds = Array.isArray(inst.commands) ? inst.commands : [];
+
+      if (state.cmdFolderFilter !== 'all' && !folders.some((f) => normalizePathKey(f) === normalizePathKey(state.cmdFolderFilter))) {
+        state.cmdFolderFilter = 'all';
+      }
+
+      const cmds = allCmds.filter((c) => commandMatchesFolderFilter(inst, c, state.cmdFolderFilter));
+      const runningCount = cmds.filter((c) => c.status === 'running').length;
+      const exitedCount = cmds.length - runningCount;
+      const totalExitedCount = allCmds.filter((c) => c.status !== 'running').length;
+      const isFolderFiltered = state.cmdFolderFilter !== 'all';
+      const sorted = cmds.slice().sort((a, b) => ((b.status === 'running') - (a.status === 'running')) || ((b.startTime || b.startedAt || 0) - (a.startTime || a.startedAt || 0)));
+
+      const folderSelectHtml = folders.length > 0 ? `
+        <div class="card" style="padding:10px 12px; gap:6px;">
+          <label class="field-label" for="mCmdFolderSelect" style="margin-bottom:0;">Workspace Folder</label>
+          <select id="mCmdFolderSelect" class="select-input">
+            <option value="all" ${state.cmdFolderFilter === 'all' ? 'selected' : ''}>All Folders (${allCmds.length})</option>
+            ${folders.map((f) => {
+              const count = allCmds.filter((c) => commandMatchesFolderFilter(inst, c, f)).length;
+              const sel = state.cmdFolderFilter !== 'all' && normalizePathKey(state.cmdFolderFilter) === normalizePathKey(f);
+              return `<option value="${esc(f)}" ${sel ? 'selected' : ''}>${esc(folderLabel(f))} (${count})</option>`;
+            }).join('')}
+          </select>
+        </div>
+      ` : '';
+
+      const clearBtnsHtml = isFolderFiltered
+        ? `
+          <div class="flex-row" style="gap:6px; flex-wrap:wrap; justify-content:flex-end;">
+            <button id="mBtnClearExitedCmds" class="btn btn-secondary btn-sm" ${exitedCount > 0 ? '' : 'disabled'}>${exitedCount > 0 ? `Clear Folder (${exitedCount})` : 'Clear Folder'}</button>
+            <button id="mBtnClearAllExitedCmds" class="btn btn-secondary btn-sm" ${totalExitedCount > 0 ? '' : 'disabled'}>${totalExitedCount > 0 ? `Clear All (${totalExitedCount})` : 'Clear All'}</button>
+          </div>
+        `
+        : `<button id="mBtnClearAllExitedCmds" class="btn btn-secondary btn-sm" ${totalExitedCount > 0 ? '' : 'disabled'}>${totalExitedCount > 0 ? `Clear Exited (${totalExitedCount})` : 'Clear Exited'}</button>`;
+
+      const toolbarHtml = `
+        <div class="card" style="padding:10px 12px;">
+          <div class="flex-row" style="justify-content:space-between; flex-wrap:wrap; gap:8px;">
+            <span class="muted">${runningCount} running · ${exitedCount} exited</span>
+            ${clearBtnsHtml}
+          </div>
+        </div>
+      `;
+
+      const listHtml = sorted.length ? sorted.map((c) => {
+        const status = String(c.status || 'exited').toLowerCase();
+        const running = status === 'running';
+        const hasCode = c.code !== null && c.code !== undefined;
+        const isError = status === 'failed' || (hasCode && Number(c.code) !== 0 && status !== 'stopped');
+        const isWarn = status === 'stopped' || status === 'timeout';
+        const pillCls = running ? 'online' : isError ? 'error' : isWarn ? 'connecting' : '';
+        const statusLabel = running
+          ? 'running'
+          : `${c.status || 'exited'}${hasCode ? ` (${c.code})` : ''}`;
+        const ownerFolder = resolveCommandOwnerFolder(inst, c);
+        return `
+          <div class="cmd-item" data-cmd-card="${esc(c.id)}">
+            <div class="card-head">
+              <div class="flex-row" style="gap:6px;">
+                <span class="status-pill ${pillCls}"><span class="dot"></span><span>${esc(statusLabel)}</span></span>
+                ${ownerFolder ? `<span class="chip">${esc(folderLabel(ownerFolder))}</span>` : ''}
+              </div>
+              <span class="muted">${esc(fmtTime(c.startTime || c.startedAt))}</span>
+            </div>
+            <div class="mono" style="font-size:13px; word-break:break-word;">${esc(c.command || '')}</div>
+            <pre class="cmd-pre mono ${c.output ? '' : 'hidden'}" data-cmd-pre="${esc(c.id)}">${esc(String(c.output || '').slice(-2500))}</pre>
+            <div class="flex-row" style="justify-content:space-between;">
+              ${c.outputTruncated ? `<button class="btn btn-secondary btn-sm act-load-cmd" data-id="${esc(c.id)}">Load Full Log</button>` : '<span></span>'}
+              ${running ? `<button class="btn btn-danger btn-sm act-stop-cmd" data-id="${esc(c.id)}">Stop Command</button>` : ''}
+            </div>
+          </div>
+        `;
+      }).join('') : `<div class="empty-box">${allCmds.length ? 'No commands in this folder yet.' : 'No commands recorded yet.'}</div>`;
+
+      sec.innerHTML = `${folderSelectHtml}${toolbarHtml}${listHtml}`;
+
+      if ($('mCmdFolderSelect')) {
+        $('mCmdFolderSelect').onchange = (e) => {
+          state.cmdFolderFilter = e.target.value || 'all';
+          renderCommands(inst);
+        };
+      }
+
+      if ($('mBtnClearExitedCmds')) {
+        $('mBtnClearExitedCmds').onclick = async () => {
+          try {
+            const payload = state.cmdFolderFilter !== 'all' ? { folder: state.cmdFolderFilter } : {};
+            const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/clear-exited`, { method: 'POST', body: JSON.stringify(payload) });
+            const n = Number(res && res.removed) || 0;
+            showToast(n > 0 ? `Cleared ${n} exited command${n === 1 ? '' : 's'}` : 'No exited commands to clear');
+          } catch (err) { showToast(err.message || 'Failed to clear commands'); }
+        };
+      }
+
+      if ($('mBtnClearAllExitedCmds')) {
+        $('mBtnClearAllExitedCmds').onclick = async () => {
+          try {
+            const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/clear-exited`, { method: 'POST', body: '{}' });
+            const n = Number(res && res.removed) || 0;
+            showToast(n > 0 ? `Cleared ${n} exited command${n === 1 ? '' : 's'} across instance` : 'No exited commands to clear');
+          } catch (err) { showToast(err.message || 'Failed to clear commands'); }
+        };
+      }
+
+      sec.querySelectorAll('.act-stop-cmd').forEach((b) => {
+        b.onclick = async () => {
+          await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/${encodeURIComponent(b.dataset.id)}/stop`, { method: 'POST', body: '{}' });
+          showToast('Stop signal sent');
+        };
+      });
+      sec.querySelectorAll('.act-load-cmd').forEach((b) => {
+        b.onclick = async () => {
+          try {
+            const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/${encodeURIComponent(b.dataset.id)}/output`);
+            if (res && res.command) {
+              const target = cmds.find((x) => x.id === b.dataset.id);
+              if (target) {
+                target.output = res.command.output || '';
+                target.outputTruncated = false;
+              }
+              const pre = sec.querySelector(`[data-cmd-pre="${CSS.escape(b.dataset.id)}"]`);
+              if (pre) {
+                pre.textContent = res.command.output || '';
+                pre.classList.remove('hidden');
+              }
+              b.remove();
+            }
+          } catch (err) { showToast(err.message || 'Could not load log'); }
+        };
+      });
+    }
+
+    function renderLogs(inst) {
+      const sec = $('tab-logs');
+      if (!inst) {
+        sec.innerHTML = '<div class="empty-box">No instance selected.</div>';
+        return;
+      }
+      const logs = (inst.logs || []).filter((l) => state.logFilter === 'all' || l.source === state.logFilter);
+      sec.innerHTML = `
+        <div class="card" style="padding:10px;">
+          <div class="flex-row" style="justify-content:space-between;">
+            <div class="flex-row" style="gap:5px;">
+              ${['all', 'mcp', 'tunnel', 'system'].map((f) => `<button class="btn btn-sm ${state.logFilter === f ? 'btn-primary' : 'btn-secondary'} act-log-filter" data-f="${f}">${f.toUpperCase()}</button>`).join('')}
+            </div>
+            <button id="mBtnClearLogs" class="btn btn-secondary btn-sm">Clear</button>
+          </div>
+        </div>
+        <div class="log-list">
+          ${logs.length ? logs.slice(-80).reverse().map((l) => `
+            <div class="log-row ${esc(l.level || '')}">
+              <div class="muted mono" style="font-size:10.5px;">[${esc(fmtTime(l.ts))}] ${esc(String(l.source || 'sys').toUpperCase())}</div>
+              <div class="mono" style="margin-top:2px;">${esc(l.message || '')}</div>
+            </div>
+          `).join('') : '<div class="empty-box">No logs matching filter.</div>'}
+        </div>
+      `;
+      sec.querySelectorAll('.act-log-filter').forEach((b) => {
+        b.onclick = () => { state.logFilter = b.dataset.f; renderLogs(inst); };
+      });
+      if ($('mBtnClearLogs')) {
+        $('mBtnClearLogs').onclick = async () => {
+          await api(`/api/instances/${encodeURIComponent(inst.id)}/logs/clear`, { method: 'POST', body: '{}' });
+          showToast('Logs cleared');
+        };
+      }
+    }
+
+    function connectSse() {
+      if (state.sse) { try { state.sse.close(); } catch (e) {} }
+      const es = new EventSource('/api/events');
+      state.sse = es;
+      es.addEventListener('connected', () => $('sseDot').classList.remove('offline'));
+      es.addEventListener('instance-updated', (e) => {
+        try {
+          const updated = JSON.parse(e.data);
+          const idx = state.instances.findIndex((i) => i.id === updated.id);
+          if (idx === -1) state.instances.push(updated);
+          else state.instances[idx] = updated;
+          scheduleRenderAll();
+        } catch (err) {}
+      });
+      es.addEventListener('instance-cmd-output', (e) => {
+        try {
+          const { instanceId, cmdId, chunk } = JSON.parse(e.data);
+          if (!chunk) return;
+          const inst = state.instances.find((i) => i.id === instanceId);
+          const cmd = inst && Array.isArray(inst.commands) ? inst.commands.find((c) => c.id === cmdId) : null;
+          if (cmd) {
+            cmd.output = ((cmd.output || '') + String(chunk)).slice(-60000);
+          }
+          if (state.activeTab === 'commands' && instanceId === state.selectedId) {
+            const pre = document.querySelector(`[data-cmd-pre="${CSS.escape(String(cmdId))}"]`);
+            if (pre) {
+              pre.classList.remove('hidden');
+              pre.textContent = String((cmd && cmd.output) || chunk).slice(-2500);
+              pre.scrollTop = pre.scrollHeight;
+            }
+          }
+        } catch (err) {}
+      });
+      es.addEventListener('instance-log', (e) => {
+        try {
+          const { instanceId, entry } = JSON.parse(e.data);
+          const inst = state.instances.find((i) => i.id === instanceId);
+          if (!inst) return;
+          inst.logs = Array.isArray(inst.logs) ? inst.logs : [];
+          inst.logs.push(entry);
+          if (inst.logs.length > 500) inst.logs.shift();
+          if (inst.id === state.selectedId) {
+            $('navBadgeLogs').textContent = String(inst.logs.length);
+            if (state.activeTab === 'logs' && (state.logFilter === 'all' || entry.source === state.logFilter)) {
+              const list = $('tab-logs')?.querySelector('.log-list');
+              if (list) {
+                const empty = list.querySelector('.empty-box');
+                if (empty) empty.remove();
+                const row = document.createElement('div');
+                row.className = `log-row ${entry.level || ''}`;
+                row.innerHTML = `<div class="muted mono" style="font-size:10.5px;">[${esc(fmtTime(entry.ts))}] ${esc(String(entry.source || 'sys').toUpperCase())}</div><div class="mono" style="margin-top:2px;">${esc(entry.message || '')}</div>`;
+                list.prepend(row);
+                while (list.childElementCount > 80) list.lastElementChild.remove();
+              } else {
+                renderLogs(inst);
+              }
+            }
+          }
+        } catch (err) {}
+      });
+      es.addEventListener('instance-deleted', (e) => {
+        try {
+          const { id } = JSON.parse(e.data);
+          state.instances = state.instances.filter((i) => i.id !== id);
+          renderAll();
+        } catch (err) {}
+      });
+      es.addEventListener('auth-revoked', () => handleLoggedOut('Signed out from host PC.'));
+      es.onerror = () => $('sseDot').classList.add('offline');
+    }
+
+    function handleLoggedOut(msg = '') {
+      state.authenticated = false;
+      if (state.sse) { try { state.sse.close(); } catch (e) {} state.sse = null; }
+      $('appView').classList.add('hidden');
+      $('loginView').classList.remove('hidden');
+      $('loginPassword').value = '';
+      if (msg) {
+        $('loginError').textContent = msg;
+        $('loginError').classList.remove('hidden');
+      }
+    }
+
+    async function loadDashboard() {
+      const data = await api('/api/state');
+      state.authenticated = true;
+      state.instances = Array.isArray(data.instances) ? data.instances : [];
+      state.settings = { ...state.settings, ...(data.settings || {}) };
+      state.session = data.session || null;
+      document.title = `${state.settings.brandTitle || 'Latch'} — Mobile Control`;
+      const savedTheme = (() => { try { return localStorage.getItem('latch_mobile_theme'); } catch (e) { return null; } })();
+      applyTheme(savedTheme || state.settings.theme || 'dark');
+      $('loginView').classList.add('hidden');
+      $('appView').classList.remove('hidden');
+      renderAll();
+      connectSse();
+    }
+
+    // Event bindings
+    $('btnToggleLoginPwd').onclick = () => {
+      const inp = $('loginPassword');
+      inp.type = inp.type === 'password' ? 'text' : 'password';
+    };
+    $('loginForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const errBox = $('loginError');
+      errBox.classList.add('hidden');
+      const btn = $('btnLoginSubmit');
+      btn.disabled = true;
+      btn.textContent = 'Signing In…';
+      try {
+        await api('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({ password: $('loginPassword').value })
+        });
+        await loadDashboard();
+      } catch (err) {
+        errBox.textContent = err.message || 'Sign in failed';
+        errBox.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Sign In';
+      }
+    };
+    $('btnLogout').onclick = () => {
+      openConfirm('Sign Out?', 'Sign out this device from Latch LAN Control?', async () => {
+        await api('/api/auth/logout', { method: 'POST', body: '{}' });
+        handleLoggedOut();
+      });
+    };
+    $('btnTheme').onclick = () => {
+      const cur = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+      applyTheme(cur === 'dark' ? 'light' : 'dark');
+    };
+    $('instanceSelect').onchange = (e) => {
+      state.selectedId = e.target.value;
+      state.chatFolderFilter = 'all';
+      state.cmdFolderFilter = 'all';
+      state.showToken = false;
+      renderAll();
+    };
+    document.querySelectorAll('.nav-btn').forEach((btn) => {
+      btn.onclick = () => {
+        state.activeTab = btn.dataset.tab;
+        document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${state.activeTab}`));
+        renderActiveTab(getSelectedInstance());
+      };
+    });
+
+    // Boot: check 30-day persistent cookie session automatically
+    (async () => {
+      try {
+        const st = await api('/api/auth/status');
+        if (st.brandTitle) $('loginBrandTitle').textContent = st.brandTitle;
+        const savedTheme = (() => { try { return localStorage.getItem('latch_mobile_theme'); } catch (e) { return null; } })();
+        applyTheme(savedTheme || st.theme || 'dark');
+        if (st.authenticated) {
+          await loadDashboard();
+        } else {
+          $('loginView').classList.remove('hidden');
+          setTimeout(() => $('loginPassword').focus(), 50);
+        }
+      } catch (e) {
+        $('loginView').classList.remove('hidden');
+      }
+    })();
+  </script>
+</body>
+</html>

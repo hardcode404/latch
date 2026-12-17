@@ -1,0 +1,22 @@
+[package]
+name = "latch-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arboard.workspace = true
+axum.workspace = true
+futures-core.workspace = true
+getrandom.workspace = true
+if-addrs.workspace = true
+scrypt.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+latch-mcp = { path = "../latch-mcp" }
+latch-protocol = { path = "../latch-protocol" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
