@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::Icon;
 use gpui_kit::{
     deferred, div, prelude::FluentBuilder as _, px, Animation, AnimationExt as _, App, Entity,
@@ -33,29 +34,47 @@ pub fn render_approval_banner(inst: &InstanceView, cx: &App) -> Option<gpui_kit:
     let id_deny = inst.id.clone();
     let ap_id_deny = req.id.clone();
 
+    let detail_trimmed = req.detail.trim();
+    let is_long_detail = detail_trimmed.contains('\n') || detail_trimmed.chars().count() > 80;
+    let detail_inline = (!detail_trimmed.is_empty() && !is_long_detail)
+        .then(|| detail_trimmed.to_string());
+    let detail_block = (!detail_trimmed.is_empty() && is_long_detail)
+        .then(|| detail_trimmed.replace("\r\n", "\n"));
+    let prefix_display = if prefix_btn.chars().count() > 28 {
+        let short: String = prefix_btn.chars().take(27).collect();
+        format!("{short}…")
+    } else {
+        prefix_btn
+    };
+
     Some(
         div()
             .w_full()
+            .min_w_0()
             .px(px(12.0))
             .py(px(10.0))
             .rounded(px(9.0))
             .bg(p.amber_soft)
             .border_1()
             .border_color(p.amber_border)
+            .overflow_hidden()
             .flex()
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(px(10.0))
+            .flex_col()
+            .gap(px(8.0))
             .child(
+                // Top row: title + optional short inline detail on left, action buttons pinned on right
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .w_full()
                     .min_w_0()
-                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(200.0))
                             .flex()
                             .items_center()
                             .flex_wrap()
@@ -65,107 +84,161 @@ pub fn render_approval_banner(inst: &InstanceView, cx: &App) -> Option<gpui_kit:
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.amber)
+                                    .flex_shrink_0()
                                     .child(format!("Approval Required ({count}):")),
                             )
-                            .child(div().text_color(p.text).child(req.action.clone()))
-                            .when(!req.detail.is_empty(), |this| {
+                            .child(
+                                div()
+                                    .text_color(p.text)
+                                    .flex_shrink_0()
+                                    .child(req.action.clone()),
+                            )
+                            .when_some(detail_inline, |this, detail| {
                                 this.child(
                                     div()
+                                        .max_w(px(480.0))
+                                        .min_w_0()
                                         .px(px(6.0))
-                                        .py(px(1.0))
+                                        .py(px(1.5))
                                         .rounded(px(4.0))
                                         .bg(p.surface)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .truncate()
                                         .text_size(gpui_kit::Rems(11.5 / 16.0))
                                         .text_color(p.text)
-                                        .child(req.detail.clone()),
+                                        .child(detail),
                                 )
                             }),
                     )
-                    .when(!req.reason.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .text_size(gpui_kit::Rems(11.5 / 16.0))
-                                .text_color(p.muted)
-                                .child(req.reason.clone()),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(action_btn(
+                                "btn-approve-req",
+                                "Approve",
+                                Some(IconName::Check),
+                                BtnVariant::Primary,
+                                false,
+                                true,
+                                p,
+                                move |_, _, cx| {
+                                    CoreBridge::global(cx).clone().invoke_toast(
+                                        "latch:answer-approval",
+                                        vec![json!({
+                                            "id": id_approve,
+                                            "approvalId": ap_id_approve,
+                                            "approved": true,
+                                            "alwaysAllowPrefix": ""
+                                        })],
+                                        None,
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .when(!prefix.is_empty(), |this| {
+                                let pfx_label = format!("Always Allow {prefix_display}");
+                                this.child(action_btn(
+                                    "btn-always-allow-req",
+                                    pfx_label,
+                                    Some(IconName::ShieldCheck),
+                                    BtnVariant::Secondary,
+                                    false,
+                                    true,
+                                    p,
+                                    move |_, _, cx| {
+                                        CoreBridge::global(cx).clone().invoke_toast(
+                                            "latch:answer-approval",
+                                            vec![json!({
+                                                "id": id_always,
+                                                "approvalId": ap_id_always,
+                                                "approved": true,
+                                                "alwaysAllowPrefix": prefix
+                                            })],
+                                            Some(format!("Always allowing \"{prefix}\"")),
+                                            cx,
+                                        );
+                                    },
+                                ))
+                            })
+                            .child(action_btn(
+                                "btn-deny-req",
+                                "Deny",
+                                Some(IconName::X),
+                                BtnVariant::Danger,
+                                false,
+                                true,
+                                p,
+                                move |_, _, cx| {
+                                    CoreBridge::global(cx).clone().invoke_toast(
+                                        "latch:answer-approval",
+                                        vec![json!({
+                                            "id": id_deny,
+                                            "approvalId": ap_id_deny,
+                                            "approved": false,
+                                            "alwaysAllowPrefix": ""
+                                        })],
+                                        None,
+                                        cx,
+                                    );
+                                },
+                            )),
+                    ),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .child(action_btn(
-                        "btn-approve-req",
-                        "Approve",
-                        Some(IconName::Check),
-                        BtnVariant::Primary,
-                        false,
-                        true,
-                        p,
-                        move |_, _, cx| {
-                            CoreBridge::global(cx).clone().invoke_toast(
-                                "latch:answer-approval",
-                                vec![json!({
-                                    "id": id_approve,
-                                    "approvalId": ap_id_approve,
-                                    "approved": true,
-                                    "alwaysAllowPrefix": ""
-                                })],
-                                None,
-                                cx,
-                            );
-                        },
-                    ))
-                    .when(!prefix.is_empty(), |this| {
-                        let pfx_label = format!("Always Allow {prefix_btn}");
-                        this.child(action_btn(
-                            "btn-always-allow-req",
-                            pfx_label,
-                            Some(IconName::ShieldCheck),
-                            BtnVariant::Secondary,
-                            false,
-                            true,
-                            p,
-                            move |_, _, cx| {
-                                CoreBridge::global(cx).clone().invoke_toast(
-                                    "latch:answer-approval",
-                                    vec![json!({
-                                        "id": id_always,
-                                        "approvalId": ap_id_always,
-                                        "approved": true,
-                                        "alwaysAllowPrefix": prefix
-                                    })],
-                                    Some(format!("Always allowing \"{prefix}\"")),
-                                    cx,
-                                );
-                            },
-                        ))
+            .when(!req.reason.is_empty(), |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(gpui_kit::Rems(11.5 / 16.0))
+                        .text_color(p.muted)
+                        .child(req.reason.clone()),
+                )
+            })
+            .when_some(detail_block, |this, detail| {
+                let block_id = SharedString::from(format!("approval-detail-scroll-{}", req.id));
+                let lines: Vec<gpui_kit::AnyElement> = detail
+                    .split('\n')
+                    .map(|line| {
+                        let txt = if line.is_empty() {
+                            " ".to_string()
+                        } else {
+                            line.to_string()
+                        };
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(gpui_kit::Rems(11.5 / 16.0))
+                            .text_color(p.text)
+                            .child(txt)
+                            .into_any_element()
                     })
-                    .child(action_btn(
-                        "btn-deny-req",
-                        "Deny",
-                        Some(IconName::X),
-                        BtnVariant::Danger,
-                        false,
-                        true,
-                        p,
-                        move |_, _, cx| {
-                            CoreBridge::global(cx).clone().invoke_toast(
-                                "latch:answer-approval",
-                                vec![json!({
-                                    "id": id_deny,
-                                    "approvalId": ap_id_deny,
-                                    "approved": false,
-                                    "alwaysAllowPrefix": ""
-                                })],
-                                None,
-                                cx,
-                            );
-                        },
-                    )),
-            )
+                    .collect();
+                this.child(
+                    div()
+                        .id(block_id)
+                        .w_full()
+                        .min_w_0()
+                        .max_h(px(160.0))
+                        .rounded(px(7.0))
+                        .bg(p.console_bg)
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .overflow_y_scrollbar()
+                        .children(lines),
+                )
+            })
             .into_any_element(),
     )
 }
