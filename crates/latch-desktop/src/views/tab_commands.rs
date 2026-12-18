@@ -70,6 +70,8 @@ pub fn render_commands_tab(
         String::new()
     };
     let iid_clear_all = inst.id.clone();
+    let store_clear = store.clone();
+    let store_clear_all = store.clone();
 
     let header = div()
         .w_full()
@@ -113,11 +115,43 @@ pub fn render_commands_tab(
                     true,
                     p,
                     move |_, _, cx| {
-                        CoreBridge::global(cx).clone().invoke_toast(
+                        let st = store_clear.clone();
+                        CoreBridge::global(cx).clone().invoke(
                             "latch:clear-exited-commands",
                             vec![json!({ "id": iid_clear, "folder": folder_clear })],
-                            Some("Cleared exited commands".to_string()),
                             cx,
+                            move |outcome, cx| {
+                                st.update(cx, |s, cx| {
+                                    if outcome.response.ok {
+                                        let removed = outcome
+                                            .response
+                                            .result
+                                            .as_ref()
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or(0);
+                                        if removed > 0 {
+                                            let suffix = if removed == 1 { "" } else { "s" };
+                                            s.push_toast(
+                                                format!("Cleared {removed} exited command{suffix}"),
+                                                ToastKind::Success,
+                                                cx,
+                                            );
+                                        } else {
+                                            s.push_toast(
+                                                "No exited commands to clear",
+                                                ToastKind::Info,
+                                                cx,
+                                            );
+                                        }
+                                    } else {
+                                        let err = outcome
+                                            .response
+                                            .error
+                                            .unwrap_or_else(|| "Clear commands failed".to_string());
+                                        s.push_toast(err, ToastKind::Error, cx);
+                                    }
+                                });
+                            },
                         );
                     },
                 ))
@@ -131,11 +165,43 @@ pub fn render_commands_tab(
                         true,
                         p,
                         move |_, _, cx| {
-                            CoreBridge::global(cx).clone().invoke_toast(
+                            let st = store_clear_all.clone();
+                            CoreBridge::global(cx).clone().invoke(
                                 "latch:clear-exited-commands",
                                 vec![json!({ "id": iid_clear_all, "folder": "" })],
-                                Some("Cleared all exited commands".to_string()),
                                 cx,
+                                move |outcome, cx| {
+                                    st.update(cx, |s, cx| {
+                                        if outcome.response.ok {
+                                            let removed = outcome
+                                                .response
+                                                .result
+                                                .as_ref()
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(0);
+                                            if removed > 0 {
+                                                let suffix = if removed == 1 { "" } else { "s" };
+                                                s.push_toast(
+                                                    format!("Cleared {removed} exited command{suffix} across instance"),
+                                                    ToastKind::Success,
+                                                    cx,
+                                                );
+                                            } else {
+                                                s.push_toast(
+                                                    "No exited commands to clear",
+                                                    ToastKind::Info,
+                                                    cx,
+                                                );
+                                            }
+                                        } else {
+                                            let err = outcome
+                                                .response
+                                                .error
+                                                .unwrap_or_else(|| "Clear commands failed".to_string());
+                                            s.push_toast(err, ToastKind::Error, cx);
+                                        }
+                                    });
+                                },
                             );
                         },
                     ))

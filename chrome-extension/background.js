@@ -2,7 +2,7 @@
 'use strict';
 
 const LATCH_NOTIFIER_URL = 'http://127.0.0.1:3789';
-const WORKER_PROTOCOL_VERSION = 15;
+const WORKER_PROTOCOL_VERSION = 17;
 importScripts('notifier-state.js');
 const ACTIVE_POLL_INTERVAL_MS = 2000;
 const KEEPALIVE_ALARM_NAME = 'latch-poll-chat-tabs';
@@ -29,7 +29,7 @@ const DEFAULT_SETTINGS = {
   soundPreset: 'marimba',
   doneSoundPreset: 'cadence',
   onlyWhenUnfocused: false,
-  notifyResponseDone: false,
+  notifyResponseDone: true,
   cooldownSec: 3
 };
 
@@ -85,7 +85,7 @@ async function processSnapshot(tab, snapshot) {
     if (!state) return { ok: true, stale: true };
     await writeWatch(tabId, state);
     if (!previous || previous.phase !== state.phase || previous.turnId !== state.turnId) {
-      diagnostic('state', tabId, state.phase);
+      diagnostic('state', tabId, state.phase + (state.workingReason ? ' (' + state.workingReason + ')' : ''));
     }
     if (snapshot.lastSendError && (!previous || previous.lastSendError !== snapshot.lastSendError)) {
       diagnostic('watcher-message-error', tabId, snapshot.lastSendError);
@@ -100,10 +100,6 @@ async function processSnapshot(tab, snapshot) {
     }
     const settings = await getSettings();
     await setPendingBadge(tabId, settings.enabled && state.activeIds.length > 0);
-    const verified = state.events['done-' + state.turnId];
-    if (verified && state.phase === 'settling') {
-      chrome.tabs.sendMessage(tabId, { type: 'TURN_FINISHED', turnId: state.turnId }).catch(() => {});
-    }
     for (const event of Object.values(state.events)) {
       if (event.status !== 'pending' || event.nextAt > Date.now()) continue;
       if (Date.now() - state.timestamp > 10000) break;
@@ -126,6 +122,10 @@ async function processSnapshot(tab, snapshot) {
       const outcome = state.events[event.id];
       diagnostic(outcome.status, tabId, event.kind + ': ' + outcome.outcome);
     }
+    const verified = state.turnId ? state.events['done-' + state.turnId] : null;
+    if (verified && verified.status !== 'pending' && state.phase === 'settling') {
+      chrome.tabs.sendMessage(tabId, { type: 'TURN_FINISHED', turnId: state.turnId }).catch(() => {});
+    }
     return { ok: true };
   });
 }
@@ -135,6 +135,7 @@ async function getDiagnostics() {
   const tabs = Object.entries(session).filter(([k,v]) => k.startsWith(WATCH_KEY) && v).map(([k,v]) => ({
     tabId: Number(k.slice(WATCH_KEY.length)), platform: v.platform, phase: v.phase,
     lastScan: v.timestamp, freezeLock: v.freezeLock, error: v.lastSendError,
+    workingReason: v.workingReason || '',
     pending: Object.values(v.events || {}).filter(e => e.status === 'pending').length,
     failed: Object.values(v.events || {}).filter(e => e.status === 'failed').length
   }));

@@ -97,7 +97,11 @@ pub fn render_command_log_modal(
                         .border_1()
                         .border_color(p.border)
                         .text_size(gpui_kit::Rems(11.5 / 16.0))
-                        .text_color(gpui_kit::rgb(0xe2e8f0))
+                        .text_color(if p.is_dark {
+                            gpui_kit::rgb(0xe2e8f0).into()
+                        } else {
+                            p.text
+                        })
                         .child(output),
                 ),
         )

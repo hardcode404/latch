@@ -760,20 +760,39 @@ impl AppStore {
         match evt {
             CoreEvent::InstanceUpdated(val) => {
                 if let Some(updated) = InstanceView::from_value(val) {
+                    let prefix = format!("{}::", updated.id);
+                    let valid_cmds: HashSet<&str> =
+                        updated.commands.iter().map(|c| c.id.as_str()).collect();
+                    self.cmd_full_output_cache.retain(|k, _| {
+                        match k.strip_prefix(&prefix) {
+                            Some(cmd_id) => valid_cmds.contains(cmd_id),
+                            None => true,
+                        }
+                    });
                     // Clean up selected_convs that no longer exist if this is the selected instance.
-                    if self.selected_instance_id.as_deref() == Some(updated.id.as_str()) {
+                    let is_selected =
+                        self.selected_instance_id.as_deref() == Some(updated.id.as_str());
+                    if is_selected {
                         let valid: HashSet<&str> =
                             updated.conversations.iter().map(|c| c.id.as_str()).collect();
                         self.selected_convs.retain(|cid| valid.contains(cid.as_str()));
                     }
-                    if let Some(slot) = self.instances.iter_mut().find(|i| i.id == updated.id) {
-                        *slot = updated;
-                    } else {
-                        let new_id = updated.id.clone();
-                        self.instances.push(updated);
-                        if self.selected_instance_id.is_none() {
-                            self.selected_instance_id = Some(new_id);
-                        }
+                    let logs_len_changed =
+                        if let Some(slot) = self.instances.iter_mut().find(|i| i.id == updated.id) {
+                            let changed = slot.logs.len() != updated.logs.len();
+                            *slot = updated;
+                            changed
+                        } else {
+                            let new_id = updated.id.clone();
+                            let changed = !updated.logs.is_empty();
+                            self.instances.push(updated);
+                            if self.selected_instance_id.is_none() {
+                                self.selected_instance_id = Some(new_id);
+                            }
+                            changed
+                        };
+                    if is_selected && logs_len_changed {
+                        self.logs_version = self.logs_version.wrapping_add(1);
                     }
                     cx.notify();
                 }

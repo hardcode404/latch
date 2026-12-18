@@ -244,6 +244,10 @@ impl NotifierHandle {
         }
     }
 
+    pub fn has_ui(&self) -> bool {
+        self.inner.has_ui
+    }
+
     pub fn port(&self) -> u16 {
         self.inner
             .port
@@ -390,7 +394,11 @@ impl NotifierHandle {
         // Atomically check `event_id` deduplication and insert the new record under a single lock
         // so concurrent HTTP `/notify` requests with the same `eventId` never race.
         let (id, payload, base_result) = {
-            let mut st = self.inner.state.lock().unwrap();
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let expired: Vec<String> = st
                 .delivery_records
                 .iter()
@@ -533,7 +541,11 @@ impl NotifierHandle {
             error,
         };
         let waiters = {
-            let mut st = self.inner.state.lock().unwrap();
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let Some(rec) = st.records.get_mut(id) else {
                 return false;
             };
@@ -570,7 +582,11 @@ impl NotifierHandle {
 
     pub async fn wait_for_rendered(&self, id: &str, event_id: &str) -> RenderOutcome {
         let rx = {
-            let mut st = self.inner.state.lock().unwrap();
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if !event_id.is_empty() {
                 if let Some(entry) = st.delivery_records.get(event_id) {
                     if entry.toast_id == id {
@@ -604,7 +620,11 @@ impl NotifierHandle {
 
     pub fn handle_clicked(&self, id: &str) {
         let ui_cmd = {
-            let st = self.inner.state.lock().unwrap();
+            let st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let Some(rec) = st.records.get(id) else {
                 return;
             };
@@ -679,8 +699,9 @@ impl NotifierHandle {
             .inner
             .state
             .lock()
-            .map(|st| st.records.contains_key(id))
-            .unwrap_or(false);
+            .unwrap_or_else(|e| e.into_inner())
+            .records
+            .contains_key(id);
         if exists {
             self.settle_record(
                 id,
@@ -698,7 +719,11 @@ impl NotifierHandle {
     pub fn dismiss_approval(&self, instance_id: &str, approval_id: &str) -> bool {
         let key = format!("{instance_id}:{approval_id}");
         let toast_id = {
-            let mut st = self.inner.state.lock().unwrap();
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             st.approval_toast_map.remove(&key)
         };
         match toast_id {
@@ -709,7 +734,11 @@ impl NotifierHandle {
 
     pub async fn wait_for_event(&self, id: &str, timeout_ms: u64) -> Value {
         let rx = {
-            let mut st = self.inner.state.lock().unwrap();
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let Some(rec) = st.records.get_mut(id) else {
                 return json!({
                     "ok": true,
@@ -756,7 +785,10 @@ impl NotifierHandle {
             .inner
             .state
             .lock()
-            .map(|st| st.records.get(id).map(|r| !r.settled).unwrap_or(false))
+            .unwrap_or_else(|e| e.into_inner())
+            .records
+            .get(id)
+            .map(|r| !r.settled)
             .unwrap_or(false);
         if still_active {
             self.emit_ui(NotifierUiCommand::DismissToast(id.to_string()));
@@ -772,7 +804,11 @@ impl NotifierHandle {
 
     fn settle_record(&self, id: &str, outcome: ToastEventOutcome) {
         let (waiters, need_render_fail) = {
-            let mut st = self.inner.state.lock().unwrap();
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let Some(rec) = st.records.get_mut(id) else {
                 return;
             };

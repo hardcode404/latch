@@ -159,17 +159,35 @@ fn collect_source_files(source_dir: Option<&Path>) -> SourceExtFiles {
     (manifest, files, "embedded://chrome-extension".to_string())
 }
 
-pub fn discover_source_extension_dir(asset_root: Option<&Path>) -> Option<PathBuf> {
+fn discover_source_extension_dir_with(
+    asset_root: Option<&Path>,
+    cwd_override: Option<&Path>,
+    allow_cwd: bool,
+) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(root) = asset_root {
         candidates.push(root.join("chrome-extension"));
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("chrome-extension"));
+    if allow_cwd {
+        if let Some(cwd) = cwd_override {
+            candidates.push(cwd.join("chrome-extension"));
+        }
     }
     candidates
         .into_iter()
         .find(|d| d.join("manifest.json").is_file())
+}
+
+pub fn discover_source_extension_dir(asset_root: Option<&Path>) -> Option<PathBuf> {
+    let allow_cwd = std::env::var("LATCH_USE_CWD_EXTENSION")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let cwd = if allow_cwd {
+        std::env::current_dir().ok()
+    } else {
+        None
+    };
+    discover_source_extension_dir_with(asset_root, cwd.as_deref(), allow_cwd)
 }
 
 pub fn sync_chrome_extension(latch_home: &Path, source_dir: Option<&Path>) -> Value {
@@ -244,19 +262,40 @@ pub fn sync_chrome_extension(latch_home: &Path, source_dir: Option<&Path>) -> Va
         }
     }
 
+    let mut write_errors: Vec<String> = Vec::new();
     for (rel, bytes) in &src_files {
         let dst = target_dir.join(rel);
         if let Some(parent) = dst.parent() {
-            let _ = fs::create_dir_all(parent);
+            if let Err(e) = fs::create_dir_all(parent) {
+                write_errors.push(format!("{rel}: {e}"));
+                continue;
+            }
         }
         let needs_write = match fs::read(&dst) {
             Ok(existing_bytes) => existing_bytes != *bytes,
             Err(_) => true,
         };
         if needs_write {
-            let _ = fs::write(&dst, bytes);
-            changed = true;
+            match fs::write(&dst, bytes) {
+                Ok(()) => changed = true,
+                Err(e) => write_errors.push(format!("{rel}: {e}")),
+            }
         }
+    }
+
+    if !write_errors.is_empty() {
+        return json!({
+            "ok": false,
+            "synced": false,
+            "updated": changed,
+            "downgradePrevented": false,
+            "name": src_name,
+            "version": src_version,
+            "error": format!("Failed to write Chrome extension files: {}", write_errors.join("; ")),
+            "sourceDir": src_label,
+            "targetDir": target_dir.to_string_lossy(),
+            "fileCount": src_files.len()
+        });
     }
 
     json!({
@@ -596,6 +635,17 @@ mod tests {
         assert_eq!(fourth["downgradePrevented"], true);
         assert_eq!(fourth["version"], "9.9.9");
         assert_eq!(fourth["updated"], false);
+
+        // 5. Untrusted CWD extension is ignored unless explicitly opted in
+        let fake_cwd = tmp.join("untrusted-cwd");
+        fs::create_dir_all(fake_cwd.join("chrome-extension")).unwrap();
+        fs::write(
+            fake_cwd.join("chrome-extension").join("manifest.json"),
+            r#"{"name":"Fake","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        assert_eq!(discover_source_extension_dir_with(None, Some(&fake_cwd), false), None);
+        assert!(discover_source_extension_dir_with(None, Some(&fake_cwd), true).is_some());
 
         let _ = fs::remove_dir_all(&tmp);
     }

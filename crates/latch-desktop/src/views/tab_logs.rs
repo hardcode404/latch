@@ -196,13 +196,38 @@ pub fn render_logs_tab(
                 )),
         );
 
-    let col_ts: Hsla = rgb(0x6e6e6e).into();
-    let col_server: Hsla = rgb(0x93c5fd).into();
-    let col_tunnel: Hsla = rgb(0x4ade80).into();
-    let col_system: Hsla = rgb(0xfbbf24).into();
-    let col_err: Hsla = rgb(0xf87171).into();
-    let col_warn: Hsla = rgb(0xfbbf24).into();
-    let col_default: Hsla = rgb(0xe2e8f0).into();
+    let (col_ts, col_server, col_tunnel, col_system, col_err, col_warn, col_default, row_hover): (
+        Hsla,
+        Hsla,
+        Hsla,
+        Hsla,
+        Hsla,
+        Hsla,
+        Hsla,
+        Hsla,
+    ) = if p.is_dark {
+        (
+            rgb(0x6e6e6e).into(),
+            rgb(0x93c5fd).into(),
+            rgb(0x4ade80).into(),
+            rgb(0xfbbf24).into(),
+            rgb(0xf87171).into(),
+            rgb(0xfbbf24).into(),
+            rgb(0xe2e8f0).into(),
+            rgba(0xffffff0a).into(),
+        )
+    } else {
+        (
+            rgb(0x64748b).into(),
+            rgb(0x1d4ed8).into(),
+            rgb(0x15803d).into(),
+            rgb(0xb45309).into(),
+            rgb(0xdc2626).into(),
+            rgb(0xb45309).into(),
+            rgb(0x1e293b).into(),
+            rgba(0x0000000a).into(),
+        )
+    };
 
     let console_rows: Vec<_> = visible
         .iter()
@@ -232,7 +257,7 @@ pub fn render_logs_tab(
                 .py(px(1.5))
                 .px(px(4.0))
                 .rounded(px(4.0))
-                .hover(move |s| s.bg(rgba(0xffffff0a)))
+                .hover(move |s| s.bg(row_hover))
                 .flex()
                 .items_start()
                 .gap(px(10.0))

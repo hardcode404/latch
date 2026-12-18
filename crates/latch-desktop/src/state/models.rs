@@ -2,8 +2,16 @@ use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use latch_protocol::AppSettings;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DotState {
@@ -35,12 +43,17 @@ pub struct LiveActivity {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LogEntry {
+    #[serde(deserialize_with = "null_as_default")]
     pub seq: u64,
+    #[serde(deserialize_with = "null_as_default")]
     pub ts: u64,
+    #[serde(deserialize_with = "null_as_default")]
     pub source: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub level: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub message: String,
-    #[serde(alias = "text")]
+    #[serde(alias = "text", deserialize_with = "null_as_default")]
     pub text: String,
 }
 
@@ -326,19 +339,27 @@ impl ConvContextStats {
 #[serde(rename_all = "camelCase", default)]
 pub struct CommandItem {
     pub id: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub command: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub cwd: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub folder: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub status: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub background: bool,
     #[serde(alias = "code")]
     pub exit_code: Option<i32>,
-    #[serde(alias = "startTime")]
+    #[serde(alias = "startTime", deserialize_with = "null_as_default")]
     pub started_at: u64,
-    #[serde(alias = "endTime")]
+    #[serde(alias = "endTime", deserialize_with = "null_as_default")]
     pub ended_at: u64,
+    #[serde(deserialize_with = "null_as_default")]
     pub output: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub output_length: usize,
+    #[serde(deserialize_with = "null_as_default")]
     pub output_truncated: bool,
 }
 
@@ -518,7 +539,13 @@ pub struct SortedFolders {
 
 impl InstanceView {
     pub fn from_value(v: Value) -> Option<Self> {
-        serde_json::from_value(v).ok()
+        match serde_json::from_value(v) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                eprintln!("[latch-desktop] Failed to deserialize InstanceView: {err}");
+                None
+            }
+        }
     }
 
     pub fn is_running(&self) -> bool {

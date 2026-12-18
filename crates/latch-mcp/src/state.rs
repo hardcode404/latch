@@ -23,9 +23,9 @@ use crate::policy::{
 };
 use crate::sandbox::{
     assert_writable, atomic_write_file, compute_line_diff_counts, find_owning_folder,
-    format_iso_utc, is_inside_folders, normalize_lexical, path_basename, path_key_lower,
-    realpath_clean, relative_posix, resolve_abs, unix_ms, UndoHistory, MAX_DIFF_BYTES,
-    MAX_SNAPSHOT_BYTES,
+    format_iso_utc, get_forbidden_sandbox_reason, is_inside_folders, normalize_lexical,
+    path_basename, path_key_lower, realpath_clean, relative_posix, resolve_abs, unix_ms,
+    UndoHistory, MAX_DIFF_BYTES, MAX_SNAPSHOT_BYTES,
 };
 use crate::McpServerConfig;
 
@@ -249,15 +249,27 @@ pub fn default_png_data_uri() -> String {
 
 pub fn parse_icon_data_uri(uri: &str) -> Option<(String, Vec<u8>)> {
     let s = uri.trim();
+    if s.len() > 512 * 1024 {
+        return None;
+    }
     let rest = s.strip_prefix("data:")?;
     let (mime, b64) = rest.split_once(";base64,")?;
-    if !mime.starts_with("image/") {
+    let mime_lower = mime.trim().to_ascii_lowercase();
+    if !matches!(
+        mime_lower.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/webp"
+            | "image/gif"
+            | "image/svg+xml"
+    ) {
         return None;
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64.trim())
         .ok()?;
-    Some((mime.to_string(), bytes))
+    Some((mime_lower, bytes))
 }
 
 impl McpState {
@@ -294,7 +306,7 @@ impl McpState {
                         continue;
                     }
                     if let Ok(real) = realpath_clean(Path::new(trimmed)) {
-                        if real.is_dir() {
+                        if real.is_dir() && get_forbidden_sandbox_reason(&real).is_none() {
                             let key = path_key_lower(&real);
                             approved_sandbox_folders.insert(key.clone());
                             if !configured_folders.iter().any(|x| path_key_lower(x) == key) {
@@ -480,9 +492,17 @@ impl McpState {
 
     pub fn append_request_log(&mut self, line: &str) {
         static QUERY_SECRET_RE: OnceLock<Regex> = OnceLock::new();
+        static BEARER_SECRET_RE: OnceLock<Regex> = OnceLock::new();
+        static HDR_SECRET_RE: OnceLock<Regex> = OnceLock::new();
         let re = QUERY_SECRET_RE
             .get_or_init(|| Regex::new(r"(?i)([?&](?:token|apiKey|auth)=)[^&\s]+").unwrap());
-        let mut safe = re.replace_all(line, "${1}[REDACTED]").into_owned();
+        let bearer_re = BEARER_SECRET_RE
+            .get_or_init(|| Regex::new(r"(?i)(bearer\s+)[^\s,;]+").unwrap());
+        let hdr_re = HDR_SECRET_RE
+            .get_or_init(|| Regex::new(r"(?i)((?:x-latch-token|x-api-key)\s*[:=]\s*)[^\s,;]+").unwrap());
+        let safe_q = re.replace_all(line, "${1}[REDACTED]");
+        let safe_b = bearer_re.replace_all(&safe_q, "${1}[REDACTED]");
+        let mut safe = hdr_re.replace_all(&safe_b, "${1}[REDACTED]").into_owned();
         if let Some(ref tok) = self.auth_token {
             if !tok.is_empty() {
                 safe = safe.replace(tok, "[REDACTED]");
@@ -980,15 +1000,17 @@ impl McpState {
         let session_root = self.get_session_root_dir(session_id).to_string_lossy().into_owned();
         if !explicit_conv_id.is_empty() {
             if let Some(cid) = self.find_conv_id_by_alias(explicit_conv_id) {
-                let conv = &self.conversations[&cid];
-                let folder = if !conv.folder.is_empty() && !conv.folder.eq_ignore_ascii_case("all") {
-                    conv.folder.clone()
-                } else {
-                    inferred_folder
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or(session_root)
-                };
-                return (Some(cid.clone()), folder, cid);
+                if let Some(conv) = self.conversations.get(&cid) {
+                    let folder =
+                        if !conv.folder.is_empty() && !conv.folder.eq_ignore_ascii_case("all") {
+                            conv.folder.clone()
+                        } else {
+                            inferred_folder
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or(session_root)
+                        };
+                    return (Some(cid.clone()), folder, cid);
+                }
             }
         }
         let bound_conv = self
@@ -1083,11 +1105,16 @@ impl McpState {
         if !force_new {
             if let Some(exp) = explicit_conv_id.filter(|s| !s.trim().is_empty()) {
                 if let Some(matched_id) = self.find_conv_id_by_alias(exp) {
-                    let f = self.conversations[&matched_id].folder.clone();
-                    self.session_to_conv_id
-                        .insert(session_id.to_string(), matched_id.clone());
-                    self.remember_active_conversation_for_folder(&matched_id, &f);
-                    return matched_id;
+                    if let Some(f) = self
+                        .conversations
+                        .get(&matched_id)
+                        .map(|c| c.folder.clone())
+                    {
+                        self.session_to_conv_id
+                            .insert(session_id.to_string(), matched_id.clone());
+                        self.remember_active_conversation_for_folder(&matched_id, &f);
+                        return matched_id;
+                    }
                 }
             }
             if let Some(bound_id) = self.session_to_conv_id.get(session_id).cloned() {
@@ -1108,16 +1135,26 @@ impl McpState {
                 return last_id;
             }
             if let Some(pinned_id) = self.find_pinned_conv_id(Some(&effective_folder)) {
-                let f = self.conversations[&pinned_id].folder.clone();
-                should_bind(self, &pinned_id, false);
-                self.remember_active_conversation_for_folder(&pinned_id, &f);
-                return pinned_id;
+                if let Some(f) = self
+                    .conversations
+                    .get(&pinned_id)
+                    .map(|c| c.folder.clone())
+                {
+                    should_bind(self, &pinned_id, false);
+                    self.remember_active_conversation_for_folder(&pinned_id, &f);
+                    return pinned_id;
+                }
             }
             if let Some(latest_id) = self.find_latest_conv_id(Some(&effective_folder)) {
-                let f = self.conversations[&latest_id].folder.clone();
-                should_bind(self, &latest_id, false);
-                self.remember_active_conversation_for_folder(&latest_id, &f);
-                return latest_id;
+                if let Some(f) = self
+                    .conversations
+                    .get(&latest_id)
+                    .map(|c| c.folder.clone())
+                {
+                    should_bind(self, &latest_id, false);
+                    self.remember_active_conversation_for_folder(&latest_id, &f);
+                    return latest_id;
+                }
             }
         }
 
@@ -1313,6 +1350,12 @@ impl McpState {
                 if let Some(la) = item.last_after.take() {
                     self.session_change_bytes = self.session_change_bytes.saturating_sub(la.len());
                 }
+                if self.session_change_bytes > MAX_SNAPSHOT_BYTES {
+                    if let Some(fb) = item.first_before.take() {
+                        self.session_change_bytes =
+                            self.session_change_bytes.saturating_sub(fb.len());
+                    }
+                }
                 if self.session_change_bytes <= MAX_SNAPSHOT_BYTES {
                     break;
                 }
@@ -1473,6 +1516,7 @@ impl McpState {
             ));
         }
         assert_writable(&norm_abs, &folders)?;
+        assert_writable(&real_probe, &folders)?;
 
         let existed_before = s.existed_before
             || snap.as_ref().map(|x| x.existed_before).unwrap_or(false);
@@ -1482,8 +1526,27 @@ impl McpState {
             .or_else(|| snap.as_ref().and_then(|x| x.before_content.as_deref()));
 
         if s.op == "create" && !existed_before {
-            if norm_abs.exists() {
-                if norm_abs.is_dir() {
+            if let Ok(sym_meta) = fs::symlink_metadata(&norm_abs) {
+                if sym_meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Security Violation: Refusing to delete symbolic link during rollback \"{}\".",
+                        norm_abs.display()
+                    ));
+                }
+                let real_target = realpath_clean(&norm_abs).map_err(|e| {
+                    format!(
+                        "Security Violation: Could not verify rollback target \"{}\": {e}",
+                        norm_abs.display()
+                    )
+                })?;
+                if !is_inside_folders(&real_target, &folders) {
+                    return Err(format!(
+                        "Security Violation: Rollback target \"{}\" escapes workspace folders.",
+                        norm_abs.display()
+                    ));
+                }
+                assert_writable(&real_target, &folders)?;
+                if sym_meta.is_dir() {
                     fs::remove_dir_all(&norm_abs).map_err(|e| e.to_string())?;
                 } else {
                     fs::remove_file(&norm_abs).map_err(|e| e.to_string())?;
@@ -1569,7 +1632,11 @@ impl McpState {
             return json!({ "ok": false, "error": format!("Step \"{step_id}\" not found in conversation \"{conv_id}\".") });
         };
         if step.reverted {
-            let steps = Self::serialize_conv_steps(&self.conversations[conv_id]);
+            let steps = self
+                .conversations
+                .get(conv_id)
+                .map(Self::serialize_conv_steps)
+                .unwrap_or_else(|| Value::Array(Vec::new()));
             return json!({ "ok": true, "conversationId": conv_id, "revertedCount": 0, "steps": steps });
         }
         if let Err(e) = self.apply_step_rollback(conv_id, &step) {
@@ -1603,7 +1670,11 @@ pub async fn request_human_approval(
         st.next_approval_id += 1;
         let (tx, rx) = oneshot::channel();
         st.pending_approvals.insert(id, tx);
-        let detail_preview: String = detail.chars().take(200).collect();
+        let detail_preview: String = detail
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
         st.append_request_log(&format!(
             "[APPROVAL] {} waiting for user: {action}: {detail_preview}\n",
             format_iso_utc(unix_ms())

@@ -727,6 +727,8 @@ pub fn spawn_cloudflare_tunnel(
 
             #[cfg(target_os = "windows")]
             cmd.creation_flags(CREATE_NO_WINDOW);
+            #[cfg(unix)]
+            cmd.process_group(0);
 
             if use_named_tunnel && !tunnel_token.trim().is_empty() {
                 cmd.env("TUNNEL_TOKEN", tunnel_token.trim())
@@ -1164,7 +1166,22 @@ fn kill_pid_tree(pid: u32) {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = pid;
+        let group_ok = std::process::Command::new("kill")
+            .args(["-TERM", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !group_ok {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 

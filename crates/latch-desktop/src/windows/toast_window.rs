@@ -193,6 +193,14 @@ impl ActiveDesktopToast {
     }
 }
 
+struct PendingRenderAck {
+    toast_id: String,
+    play_sound: bool,
+    sound_preset: String,
+    volume: u8,
+    kind: String,
+}
+
 /// Reactive state backing the native transparent desktop toast overlay stack.
 pub struct ToastOverlayState {
     pub toasts: Vec<ActiveDesktopToast>,
@@ -200,6 +208,7 @@ pub struct ToastOverlayState {
     pub window_opening: bool,
     pub window_configured: bool,
     pub smoke_mode: bool,
+    pending_window_acks: Vec<PendingRenderAck>,
 }
 
 impl ToastOverlayState {
@@ -210,6 +219,7 @@ impl ToastOverlayState {
             window_opening: false,
             window_configured: false,
             smoke_mode,
+            pending_window_acks: Vec::new(),
         }
     }
 
@@ -920,7 +930,7 @@ pub fn sync_or_hide_toast_window(cx: &mut App) {
         ))),
         titlebar: None,
         focus: false,
-        show: false,
+        show: cfg!(not(target_os = "windows")),
         kind: WindowKind::PopUp,
         is_movable: false,
         is_resizable: false,
@@ -943,51 +953,113 @@ pub fn sync_or_hide_toast_window(cx: &mut App) {
     cx.spawn(async move |cx| {
         let res = open_task.await;
         cx.update(|cx| {
-            bridge_for_win.toast_state.update(cx, |s, _| {
+            let pending_acks = bridge_for_win.toast_state.update(cx, |s, _| {
                 s.window_opening = false;
+                std::mem::take(&mut s.pending_window_acks)
             });
-            if let Ok(handle) = res {
-                bridge_for_win.set_toast_window(handle.into());
-                // Apply pure WS_POPUP + disable DWM border/accent and position outside AppCell borrow.
-                sync_or_hide_toast_window(cx);
-                bridge_for_win.toast_state.update(cx, |_, cx| {
-                    cx.notify();
-                });
+            match res {
+                Ok(handle) => {
+                    bridge_for_win.set_toast_window(handle.into());
+                    // Apply pure WS_POPUP + disable DWM border/accent and position outside AppCell borrow.
+                    sync_or_hide_toast_window(cx);
+                    let live_ids: Vec<String> = bridge_for_win.toast_state.update(cx, |s, cx| {
+                        cx.notify();
+                        s.toasts.iter().map(|t| t.payload.id.clone()).collect()
+                    });
+                    for ack in pending_acks {
+                        if live_ids.iter().any(|id| id == &ack.toast_id) {
+                            dispatch_render_ack(&bridge_for_win, ack);
+                        }
+                    }
+                }
+                Err(_) => {
+                    if !pending_acks.is_empty() {
+                        bridge_for_win.toast_state.update(cx, |s, cx| {
+                            for ack in &pending_acks {
+                                s.toasts.retain(|t| t.payload.id != ack.toast_id);
+                            }
+                            cx.notify();
+                        });
+                        for ack in pending_acks {
+                            bridge_for_win.notifier.confirm_render(
+                                &ack.toast_id,
+                                false,
+                                None,
+                                Some("toast-window-open-failed".to_string()),
+                            );
+                        }
+                    }
+                }
             }
         });
     })
     .detach();
 }
 
+fn dispatch_render_ack(bridge: &CoreBridge, ack: PendingRenderAck) {
+    let notifier = bridge.notifier.clone();
+    let audio = bridge.audio.clone();
+    if ack.play_sound {
+        bridge.rt.spawn_blocking(move || {
+            let status = audio.play_chime(&ack.sound_preset, ack.volume, &ack.kind);
+            notifier.confirm_render(&ack.toast_id, true, Some(status.to_string()), None);
+        });
+    } else {
+        notifier.confirm_render(&ack.toast_id, true, Some("disabled".to_string()), None);
+    }
+}
+
 /// Handle a `NotifierUiCommand::ShowToast` end-to-end:
 /// 1. Push onto the native GPUI toast stack and open/reposition the transparent overlay window.
-/// 2. Synthesize & play the requested audio chime on the dedicated `AudioEngine` worker thread.
-/// 3. Report render + sound confirmation back to `NotifierHandle::confirm_render`.
+/// 2. Only once the overlay window exists (or immediately in `--smoke-test`), synthesize & play
+///    the requested audio chime on the dedicated `AudioEngine` worker thread.
+/// 3. Report accurate render + sound confirmation back to `NotifierHandle::confirm_render`.
 pub fn handle_show_desktop_toast(payload: ToastPayload, cx: &mut App) {
     let bridge = CoreBridge::global(cx).clone();
-    let toast_id = payload.id.clone();
-    let play_sound = payload.play_sound;
-    let sound_preset = payload.sound_preset.clone();
-    let volume = payload.volume;
-    let kind = payload.kind.clone();
+    let ack = PendingRenderAck {
+        toast_id: payload.id.clone(),
+        play_sound: payload.play_sound,
+        sound_preset: payload.sound_preset.clone(),
+        volume: payload.volume,
+        kind: payload.kind.clone(),
+    };
+
+    if ack.toast_id.trim().is_empty() {
+        return;
+    }
 
     let inserted = bridge
         .toast_state
         .update(cx, |s, cx| s.push_toast(payload, cx));
-
-    if inserted {
-        sync_or_hide_toast_window(cx);
+    if !inserted {
+        return;
     }
 
-    let notifier = bridge.notifier.clone();
-    let audio = bridge.audio.clone();
-    if play_sound {
-        bridge.rt.spawn_blocking(move || {
-            let status = audio.play_chime(&sound_preset, volume, &kind);
-            notifier.confirm_render(&toast_id, true, Some(status.to_string()), None);
+    if bridge.toast_state.read(cx).smoke_mode {
+        dispatch_render_ack(&bridge, ack);
+        return;
+    }
+
+    sync_or_hide_toast_window(cx);
+
+    let window_ready = bridge.get_toast_window().is_some();
+    let window_opening = bridge.toast_state.read(cx).window_opening;
+    if window_ready {
+        dispatch_render_ack(&bridge, ack);
+    } else if window_opening {
+        bridge.toast_state.update(cx, |s, _| {
+            s.pending_window_acks.push(ack);
         });
     } else {
-        notifier.confirm_render(&toast_id, true, Some("disabled".to_string()), None);
+        bridge
+            .toast_state
+            .update(cx, |s, cx| s.remove_toast(&ack.toast_id, cx));
+        bridge.notifier.confirm_render(
+            &ack.toast_id,
+            false,
+            None,
+            Some("toast-window-unavailable".to_string()),
+        );
     }
 }
 

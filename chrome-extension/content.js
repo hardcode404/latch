@@ -42,8 +42,7 @@
     '.response-streaming'
   ].join(', ');
 
-  const BUSY_SELECTOR = [
-    '[aria-busy="true"]',
+  const SPINNER_BUSY_SELECTOR = [
     'mat-progress-spinner',
     'mat-spinner',
     'mat-progress-bar',
@@ -54,6 +53,20 @@
     '[data-testid*="streaming"]',
     '[data-test-id*="spinner"]'
   ].join(', ');
+
+  const BUSY_SELECTOR = [
+    '[aria-busy="true"]',
+    SPINNER_BUSY_SELECTOR
+  ].join(', ');
+
+  const IGNORED_BUSY_SELECTOR = [
+    '.hotline-card-live-region',
+    '[class*="hotline-card"]',
+    '[class*="hotline"]',
+    '[class*="live-region"]'
+  ].join(', ');
+
+  const VALID_ARIA_BUSY_TOKEN_RE = /\b(stream(ing)?|generat(e|ing)|think(ing)?|spinner|progress|loading|pending|tool[-_]?call|model[-_]?response|assistant)\b/i;
 
   const ASSISTANT_RESPONSE_SELECTOR = [
     'model-response',
@@ -107,7 +120,12 @@
   let lastContentMutationAt = 0;
   let microtaskScheduled = false;
   let scanTimer = null;
+  let settleTimer = null;
   let disposed = false;
+
+  // Keep aligned with SETTLE_MS / QUIET_MS in notifier-state.js
+  const SETTLE_MS = 3200;
+  const QUIET_MS = 2400;
 
   // Working (streaming / task-mode / busy) state mirrored straight to the unthrottled background service worker
 
@@ -309,19 +327,17 @@
 
     // In background tabs or minimized Chrome windows, Chromium may defer layout boxes (0x0 rects),
     // so validate via ancestor CSS visibility instead of rejecting on geometry alone.
+    // Still skip elements explicitly collapsed to 0px via CSS so idle spinners never stick.
     if (document.hidden) {
+      if (style.display !== 'contents' && (style.width === '0px' || style.height === '0px')) {
+        return false;
+      }
       return !isHiddenByAncestors(el);
     }
 
     if (isHiddenByAncestors(el)) return false;
 
-    if (hasVisibleGeometry(el, style)) return true;
-    if (typeof el.checkVisibility === 'function') {
-      try {
-        return el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true });
-      } catch (_err) {}
-    }
-    return false;
+    return hasVisibleGeometry(el, style);
   }
 
   function collectButtons(root, out = [], seen = new Set()) {
@@ -550,20 +566,42 @@
     return false;
   }
 
-  function detectBusyWorkInProgress() {
-    if (!document.body) return false;
+  function isRelevantAriaBusyElement(el) {
+    if (!el || el.getAttribute('aria-busy') !== 'true') return false;
+    if (el.closest && el.closest(IGNORED_BUSY_SELECTOR)) return false;
+    if (el.matches && el.matches(ASSISTANT_RESPONSE_SELECTOR)) return true;
+    const tag = String(el.tagName || '').toLowerCase();
+    const cls = typeof el.className === 'string' ? el.className : '';
+    const testId = String((el.getAttribute && (el.getAttribute('data-testid') || el.getAttribute('data-test-id'))) || '');
+    return VALID_ARIA_BUSY_TOKEN_RE.test(`${tag} ${cls} ${testId}`);
+  }
+
+  function describeBusyElement(el) {
+    const tag = String(el.tagName || 'el').toLowerCase();
+    const cls = typeof el.className === 'string'
+      ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.')
+      : '';
+    const suffix = el.getAttribute && el.getAttribute('aria-busy') === 'true' ? '[aria-busy]' : '';
+    return (cls ? `${tag}.${cls}` : tag) + suffix;
+  }
+
+  function detectBusyWorkReason() {
+    if (!document.body) return '';
     const nodes = document.body.querySelectorAll(BUSY_SELECTOR);
     for (const el of nodes) {
-      // Ignore sidebar / nav chrome / hidden off-screen spinners
+      // Ignore sidebar / nav chrome / unrelated live-region cards / hidden off-screen spinners
       if (el.closest && el.closest('nav, aside, [role="navigation"], mat-sidenav, .sidenav')) continue;
+      if (el.closest && el.closest(IGNORED_BUSY_SELECTOR)) continue;
       if (el.closest && !el.closest(CHAT_WORK_SCOPE_SELECTOR)) continue;
+      const isSpinner = Boolean(el.matches && el.matches(SPINNER_BUSY_SELECTOR));
+      if (!isSpinner && !isRelevantAriaBusyElement(el)) continue;
       if (!isElementVisible(el, { ignoreDisabled: true })) continue;
       if (el.matches && el.matches('mat-progress-bar, [role="progressbar"]') && isCompletedProgressBar(el)) {
         continue;
       }
-      return true;
+      return describeBusyElement(el);
     }
-    return false;
+    return '';
   }
 
   function inspectPageState() {
@@ -575,10 +613,14 @@
     }
     const buttons = cachedButtons.filter(btn => btn.isConnected);
     const approvals = findActiveApprovalPrompts(buttons);
-    const streaming = detectStreamingButton(buttons, platform) || detectStrongStreamingDom();
+    const hasStopBtn = detectStreamingButton(buttons, platform);
+    const hasStreamingDom = !hasStopBtn && detectStrongStreamingDom();
+    const streaming = hasStopBtn || hasStreamingDom;
     // Generic spinners/progressbars only KEEP an active turn alive (e.g. Task Mode pauses),
     // never START a turn on their own (so opening/switching conversations never triggers Finished).
-    const busy = !streaming ? detectBusyWorkInProgress() : false;
+    const busyReason = !streaming ? detectBusyWorkReason() : '';
+    const busy = Boolean(busyReason);
+    const workingReason = hasStopBtn ? 'stop-btn' : hasStreamingDom ? 'streaming-dom' : (turnId && busy ? busyReason : '');
     const working = streaming || (Boolean(turnId) && busy);
     const now = Date.now();
     const quietMs = lastContentMutationAt > 0 ? Math.max(0, now - lastContentMutationAt) : 99999;
@@ -590,6 +632,7 @@
       streaming,
       busy,
       working,
+      workingReason,
       isEmptyLanding,
       quietMs,
       title: document.title || platform,
@@ -599,7 +642,16 @@
   }
 
   function snapshotKey(s) {
-    return JSON.stringify([s.route, s.turnId, s.phase, s.stoppedAt, s.approvals.map(a => a.id), s.freezeLock, s.tabFocused]);
+    const quietMs = Number(s.quietMs) || 0;
+    const elapsedMs = s.stoppedAt > 0 ? Math.max(0, s.timestamp - s.stoppedAt) : 0;
+    const settleBucket = s.phase === 'settling'
+      ? [
+          elapsedMs >= SETTLE_MS ? 1 : 0,
+          quietMs >= QUIET_MS ? 1 : 0,
+          Math.min(4, Math.floor(quietMs / 800))
+        ]
+      : null;
+    return JSON.stringify([s.route, s.turnId, s.phase, s.stoppedAt, settleBucket, s.approvals.map(a => a.id), s.freezeLock, s.tabFocused]);
   }
 
   function publishSnapshot(snapshot) {
@@ -630,6 +682,7 @@
     if (disposed || !document.body || pageHidden) return null;
     handleRouteTransitionIfNeeded(detectPlatform(), Date.now());
     if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
+    if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
     const state = inspectPageState();
     const now = state.timestamp;
     lastScanAt = now;
@@ -677,9 +730,18 @@
       watcherId, watcherStartedAt, seq: ++sequence, route: location.pathname,
       turnId, phase, stoppedAt, sawStreaming, approvals,
       platform: state.platform, title: state.title, tabFocused: state.tabFocused,
-      timestamp: now, quietMs: state.quietMs, freezeLock: freezeLockStatus, lastSendError
+      timestamp: now, quietMs: state.quietMs, freezeLock: freezeLockStatus, lastSendError,
+      workingReason: phase === 'working' ? state.workingReason : ''
     };
     if (publish) publishSnapshot(lastSnapshot);
+    if (phase === 'settling' && sawStreaming && turnId && stoppedAt > 0 && !hasActivePrompt) {
+      const remainingSettle = Math.max(0, SETTLE_MS - (now - stoppedAt));
+      const remainingQuiet = Math.max(0, QUIET_MS - state.quietMs);
+      const waitMs = Math.max(remainingSettle, remainingQuiet);
+      if (waitMs > 0) {
+        settleTimer = setTimeout(() => { settleTimer = null; scanDom(); }, waitMs + 80);
+      }
+    }
     return lastSnapshot;
   }
 
@@ -750,6 +812,7 @@
       if (turnId === msg.turnId && phase === 'settling') {
         phase = 'finished';
         sawStreaming = false;
+        if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
       }
       sendResponse({ ok: true });
       return false;
@@ -837,6 +900,7 @@
     observer.disconnect();
     clearInterval(sweepInterval);
     if (scanTimer) clearTimeout(scanTimer);
+    if (settleTimer) clearTimeout(settleTimer);
     releaseAntiFreezeWebLock();
     document.removeEventListener('animationend', scheduleScan, true);
     document.removeEventListener('transitionend', scheduleScan, true);

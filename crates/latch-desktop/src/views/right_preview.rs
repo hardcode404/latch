@@ -1158,14 +1158,38 @@ fn render_unified_diff_block(
             .into_any_element();
     }
 
-    let col_file: Hsla = rgb(0x94a3b8).into();
-    let col_hunk_fg: Hsla = rgb(0x60a5fa).into();
-    let col_hunk_bg: Hsla = hsla_rgba(0x3b82f6, 0.09);
-    let col_add_fg: Hsla = rgb(0x6ee7b7).into();
-    let col_add_bg: Hsla = hsla_rgba(0x10b981, 0.14);
-    let col_del_fg: Hsla = rgb(0xfca5a5).into();
-    let col_del_bg: Hsla = hsla_rgba(0xef4444, 0.14);
-    let col_ctx_fg: Hsla = rgb(0xcbd5e1).into();
+    let (col_file, col_hunk_fg, col_hunk_bg, col_add_fg, col_add_bg, col_del_fg, col_del_bg, col_ctx_fg): (
+        Hsla,
+        Hsla,
+        Hsla,
+        Hsla,
+        Hsla,
+        Hsla,
+        Hsla,
+        Hsla,
+    ) = if p.is_dark {
+        (
+            rgb(0x94a3b8).into(),
+            rgb(0x60a5fa).into(),
+            hsla_rgba(0x3b82f6, 0.09),
+            rgb(0x6ee7b7).into(),
+            hsla_rgba(0x10b981, 0.14),
+            rgb(0xfca5a5).into(),
+            hsla_rgba(0xef4444, 0.14),
+            rgb(0xcbd5e1).into(),
+        )
+    } else {
+        (
+            rgb(0x475569).into(),
+            rgb(0x1d4ed8).into(),
+            hsla_rgba(0x3b82f6, 0.10),
+            rgb(0x166534).into(),
+            hsla_rgba(0x16a34a, 0.13),
+            rgb(0x991b1b).into(),
+            hsla_rgba(0xdc2626, 0.12),
+            rgb(0x334155).into(),
+        )
+    };
     let col_clear: Hsla = rgba(0x00000000).into();
 
     let lines: Vec<_> = diff_text

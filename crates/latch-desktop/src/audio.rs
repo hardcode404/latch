@@ -1,6 +1,8 @@
 use std::f32::consts::{PI, TAU};
 use std::num::NonZero;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -480,6 +482,7 @@ enum AudioCmd {
         volume: u8,
         kind: String,
         muted: bool,
+        cancelled: Arc<AtomicBool>,
         reply: Sender<&'static str>,
     },
     Shutdown,
@@ -530,9 +533,16 @@ impl AudioEngine {
                             volume,
                             kind,
                             muted,
+                            cancelled,
                             reply,
                         } => {
+                            if cancelled.load(Ordering::Acquire) {
+                                continue;
+                            }
                             let samples = synthesize_chime(&preset, volume, &kind);
+                            if cancelled.load(Ordering::Acquire) {
+                                continue;
+                            }
                             if muted {
                                 let ok = !samples.is_empty()
                                     && samples.iter().all(|s| s.is_finite());
@@ -551,6 +561,10 @@ impl AudioEngine {
                                         continue;
                                     }
                                 }
+                            }
+
+                            if cancelled.load(Ordering::Acquire) {
+                                continue;
                             }
 
                             if let Some(sink) = sink_slot.as_ref() {
@@ -573,19 +587,25 @@ impl AudioEngine {
     /// Returns `"scheduled"`, `"silent-verified"`, or `"failed"` within a brief timeout.
     pub fn play_chime(&self, preset: &str, volume: u8, kind: &str) -> &'static str {
         let (reply_tx, reply_rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
         let req = AudioCmd::Play {
             preset: preset.to_string(),
             volume,
             kind: kind.to_string(),
             muted: self.muted,
+            cancelled: Arc::clone(&cancelled),
             reply: reply_tx,
         };
         if self.tx.send(req).is_err() {
             return "failed";
         }
-        reply_rx
-            .recv_timeout(Duration::from_millis(800))
-            .unwrap_or("failed")
+        match reply_rx.recv_timeout(Duration::from_millis(800)) {
+            Ok(status) => status,
+            Err(_) => {
+                cancelled.store(true, Ordering::Release);
+                "failed"
+            }
+        }
     }
 
     pub fn shutdown(&self) {

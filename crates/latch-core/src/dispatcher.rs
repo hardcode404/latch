@@ -655,7 +655,43 @@ impl CoreState {
                             .to_string(),
                         );
                     }
-                    DispatchOutcome::ok(id, n.notify(req))
+                    let event_id = req
+                        .event_id
+                        .as_deref()
+                        .unwrap_or("")
+                        .chars()
+                        .take(128)
+                        .collect::<String>();
+                    let mut result = n.notify(req);
+                    let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    if ok && n.has_ui() {
+                        let toast_id = result
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let rendered = n.wait_for_rendered(&toast_id, &event_id).await;
+                        if let Some(obj) = result.as_object_mut() {
+                            obj.insert("rendered".to_string(), json!(rendered.rendered));
+                            if let Some(ss) = rendered.sound_status.clone() {
+                                obj.insert("soundStatus".to_string(), json!(ss));
+                            }
+                            if let Some(err) = rendered.error.clone() {
+                                obj.insert("error".to_string(), json!(err));
+                            }
+                            obj.insert("ok".to_string(), json!(rendered.rendered));
+                        }
+                        if !rendered.rendered {
+                            let reason = rendered
+                                .error
+                                .unwrap_or_else(|| "renderer-failed".to_string());
+                            return DispatchOutcome::err(
+                                id,
+                                format!("Desktop toast failed to render: {reason}"),
+                            );
+                        }
+                    }
+                    DispatchOutcome::ok(id, result)
                 } else {
                     DispatchOutcome::err(id, "Desktop notifier is not initialized")
                 }
@@ -828,8 +864,10 @@ impl CoreState {
             }
             "latch:open-folder" => {
                 if let Some(target) = first.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    if Path::new(target).exists() {
+                    if Path::new(target).is_dir() {
                         let _ = open_path_os(target);
+                    } else {
+                        return DispatchOutcome::err(id, "Target path is not a directory.");
                     }
                 }
                 DispatchOutcome::ok(id, json!(true))

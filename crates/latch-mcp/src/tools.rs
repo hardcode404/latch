@@ -3,18 +3,19 @@ use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine as _;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
 use tokio::process::Command;
 
 use crate::context::{CompactInput, PlanItem};
 use crate::intel::{discover_project_rules, discover_skills, read_skill_content};
 use crate::jobs::{
-    build_snapshot_payload, clean_child_env, emit_cmd_exit, end_process_input,
-    kill_process_tree_pid, reconcile_running_processes, run_foreground_command,
+    build_snapshot_payload, clean_child_env, clear_finished_processes, emit_cmd_exit,
+    end_process_input, kill_process_tree_pid, reconcile_running_processes, run_foreground_command,
     start_background_job, stop_all_jobs, stop_process_by_id, write_process_input,
 };
 use crate::policy::ApprovalMode;
@@ -724,13 +725,17 @@ fn json_string_list(val: Option<&Value>) -> Vec<String> {
 fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
+            let [a, b, c, _] = v4.octets();
             a == 10
                 || a == 127
                 || a == 0
                 || (a == 169 && b == 254)
                 || (a == 172 && (16..=31).contains(&b))
                 || (a == 192 && b == 168)
+                || (a == 192 && b == 0 && (c == 0 || c == 2))
+                || (a == 198 && (b == 18 || b == 19))
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
                 || (a == 100 && (64..=127).contains(&b))
                 || a >= 224
         }
@@ -743,8 +748,145 @@ fn is_private_ip(ip: IpAddr) -> bool {
                 || v6.is_unspecified()
                 || (seg[0] & 0xfe00) == 0xfc00
                 || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xff00) == 0xff00
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && (seg[2] == 1 || seg[2..6] == [0; 4]))
+                || seg[0] == 0x2002
+                || (seg[0] == 0x2001 && (seg[1] == 0x0000 || seg[1] == 0x0db8))
         }
     }
+}
+
+fn read_text_file_checked(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let sym_meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if sym_meta.file_type().is_symlink() {
+        return Err("Security Violation: Refusing to read through a symbolic link.".to_string());
+    }
+    if !sym_meta.is_file() {
+        return Err("Target path is not a regular file.".to_string());
+    }
+    if sym_meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "File exceeds {} MB limit ({} bytes).",
+            max_bytes / (1024 * 1024),
+            sym_meta.len()
+        ));
+    }
+    fs::read_to_string(path).map_err(|e| e.to_string())
+}
+
+fn assert_ancestor_writable(resolved: &Path, active: &[PathBuf]) -> Result<(), String> {
+    let mut probe = resolved;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) if p != probe => probe = p,
+            _ => break,
+        }
+    }
+    let real = realpath_clean(probe)
+        .map_err(|e| format!("Security Violation: Could not verify target path: {e}"))?;
+    if !is_inside_folders(&real, active) {
+        return Err(
+            "Security Violation: Target resolves outside active workspace folders.".to_string(),
+        );
+    }
+    assert_writable(&real, active)
+}
+
+fn revalidate_for_mutation(
+    req_path: &str,
+    session_root: &Path,
+    active: &[PathBuf],
+    allow_env: bool,
+    allow_non_existent: bool,
+    strict_multi_folder_write: bool,
+) -> Result<PathBuf, String> {
+    let revalidated = validate_and_resolve(
+        req_path,
+        session_root,
+        active,
+        ResolveOptions {
+            allow_non_existent,
+            strict_multi_folder_write,
+            allow_env,
+        },
+    )?;
+    assert_writable(&revalidated, active)?;
+    if let Ok(meta) = fs::symlink_metadata(&revalidated) {
+        if meta.file_type().is_symlink() {
+            return Err("Security Violation: Refusing to mutate through a symbolic link.".to_string());
+        }
+    }
+    assert_ancestor_writable(&revalidated, active)?;
+    Ok(revalidated)
+}
+
+fn revalidate_for_delete(
+    req_path: &str,
+    session_root: &Path,
+    active: &[PathBuf],
+    configured: &[PathBuf],
+    root_dir: &Path,
+    allow_env: bool,
+) -> Result<(PathBuf, fs::Metadata), String> {
+    let revalidated = validate_and_resolve(
+        req_path,
+        session_root,
+        active,
+        ResolveOptions {
+            allow_non_existent: false,
+            strict_multi_folder_write: false,
+            allow_env,
+        },
+    )?;
+    let key = path_key_lower(&revalidated);
+    if key == path_key_lower(root_dir)
+        || active.iter().any(|f| path_key_lower(f) == key)
+        || configured.iter().any(|f| path_key_lower(f) == key)
+    {
+        return Err("Refusing to delete a workspace root folder.".to_string());
+    }
+    assert_writable(&revalidated, active)?;
+    let sym_meta = fs::symlink_metadata(&revalidated).map_err(|e| e.to_string())?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(
+            "Security Violation: Refusing to delete a symbolic link with delete_file/delete_files."
+                .to_string(),
+        );
+    }
+    let real = realpath_clean(&revalidated)
+        .map_err(|e| format!("Security Violation: Could not verify target path: {e}"))?;
+    if !is_inside_folders(&real, active) {
+        return Err(
+            "Security Violation: Target resolves outside active workspace folders.".to_string(),
+        );
+    }
+    assert_writable(&real, active)?;
+    Ok((revalidated, sym_meta))
+}
+
+fn read_manifest_checked(
+    target_dir: &Path,
+    file_name: &str,
+    active: &[PathBuf],
+    allow_env: bool,
+) -> Option<String> {
+    if is_sensitive_name(file_name, allow_env) {
+        return None;
+    }
+    let candidate = target_dir.join(file_name);
+    let sym_meta = fs::symlink_metadata(&candidate).ok()?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() || sym_meta.len() > MAX_READ_BYTES as u64 {
+        return None;
+    }
+    let canon = realpath_clean(&candidate).ok()?;
+    if !is_inside_folders(&canon, active) {
+        return None;
+    }
+    let canon_name = path_basename(&canon);
+    if is_sensitive_name(&canon_name, allow_env) {
+        return None;
+    }
+    fs::read_to_string(&canon).ok()
 }
 
 async fn resolve_public_https_url(
@@ -856,9 +998,12 @@ async fn fetch_web_doc(target_url: &str) -> Result<String, String> {
         break;
     }
     let text = final_body.ok_or_else(|| "Failed to fetch URL: Too many redirects.".to_string())?;
-    let script_re = Regex::new(r"(?is)<script\b[^>]*>.*?</script>").unwrap();
-    let style_re = Regex::new(r"(?is)<style\b[^>]*>.*?</style>").unwrap();
-    let tag_re = Regex::new(r"<[^>]+>").unwrap();
+    static SCRIPT_RE: OnceLock<Regex> = OnceLock::new();
+    static STYLE_RE: OnceLock<Regex> = OnceLock::new();
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let script_re = SCRIPT_RE.get_or_init(|| Regex::new(r"(?is)<script\b[^>]*>.*?</script>").unwrap());
+    let style_re = STYLE_RE.get_or_init(|| Regex::new(r"(?is)<style\b[^>]*>.*?</style>").unwrap());
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
     let no_script = script_re.replace_all(&text, "");
     let no_style = style_re.replace_all(&no_script, "");
     let plain = tag_re.replace_all(&no_style, " ");
@@ -918,7 +1063,16 @@ async fn run_diag_cmd(program: &str, args: &[&str], cwd: &Path) -> (bool, String
     {
         cmd.creation_flags(0x0800_0000);
     }
-    match tokio::time::timeout(Duration::from_secs(18), cmd.output()).await {
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (false, e.to_string()),
+    };
+    let pid = child.id();
+    match tokio::time::timeout(Duration::from_secs(18), child.wait_with_output()).await {
         Ok(Ok(out)) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -930,7 +1084,12 @@ async fn run_diag_cmd(program: &str, args: &[&str], cwd: &Path) -> (bool, String
             (out.status.success(), combined)
         }
         Ok(Err(e)) => (false, e.to_string()),
-        Err(_) => (false, "Diagnostic command timed out (18s).".to_string()),
+        Err(_) => {
+            if let Some(p) = pid {
+                kill_process_tree_pid(p);
+            }
+            (false, "Diagnostic command timed out (18s).".to_string())
+        }
     }
 }
 
@@ -940,10 +1099,13 @@ async fn run_git_cmd(
     timeout: Duration,
 ) -> Result<std::process::Output, Option<std::io::Error>> {
     let mut cmd = Command::new("git");
-    cmd.args(args)
-        .current_dir(cwd)
-        .env_clear()
+    cmd.env_clear()
         .envs(clean_child_env())
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .args(args)
+        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -951,6 +1113,10 @@ async fn run_git_cmd(
     #[cfg(windows)]
     {
         cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
     }
     let child = cmd.spawn().map_err(Some)?;
     let pid = child.id();
@@ -1083,24 +1249,30 @@ pub async fn handle_tool_call(
                         .get("job_id")
                         .and_then(|v| v.as_u64())
                         .ok_or_else(|| "Missing job_id.".to_string())?;
-                    let mut st = state.lock().unwrap();
-                    if !st.background_jobs.contains_key(&job_id) {
-                        return Err(format!("Job #{job_id} not found."));
-                    }
                     let act_id = format!("job-{job_id}");
-                    let pid = st.active_processes.get(&act_id).and_then(|p| p.pid);
-                    if let Some(entry) = st.active_processes.get_mut(&act_id) {
-                        entry.stopped_by_user = true;
-                        if let Some(ref tx) = entry.ctrl_tx {
-                            let _ = tx.send(crate::state::ProcControlMsg::Kill);
+                    let pid = {
+                        let mut st = state.lock().unwrap();
+                        if !st.background_jobs.contains_key(&job_id) {
+                            return Err(format!("Job #{job_id} not found."));
                         }
-                    }
+                        let pid = st.active_processes.get(&act_id).and_then(|p| p.pid);
+                        if let Some(entry) = st.active_processes.get_mut(&act_id) {
+                            entry.stopped_by_user = true;
+                            if let Some(ref tx) = entry.ctrl_tx {
+                                let _ = tx.send(crate::state::ProcControlMsg::Kill);
+                            }
+                        }
+                        pid
+                    };
                     let ok = pid.map(kill_process_tree_pid).unwrap_or(true);
-                    if let Some(jr) = st.background_jobs.get_mut(&job_id) {
-                        jr.status = "stopped".to_string();
-                        jr.end_time = Some(unix_ms());
+                    {
+                        let mut st = state.lock().unwrap();
+                        if let Some(jr) = st.background_jobs.get_mut(&job_id) {
+                            jr.status = "stopped".to_string();
+                            jr.end_time = Some(unix_ms());
+                        }
+                        emit_cmd_exit(&mut st, &act_id, None, Some("SIGTERM".to_string()), "stopped");
                     }
-                    emit_cmd_exit(&mut st, &act_id, None, Some("SIGTERM".to_string()), "stopped");
                     Ok(ToolOutput::Text(if ok {
                         format!("Job #{job_id} and its child processes were stopped.")
                     } else {
@@ -1239,17 +1411,20 @@ pub async fn handle_tool_call(
 
         // --- 4. Dependency Inspector ---
         "inspect_dependencies" => {
-            let target_dir = {
+            let (target_dir, active, allow_env) = {
                 let st = state.lock().unwrap();
                 let req = args
                     .get("folder")
                     .or_else(|| args.get("cwd"))
                     .and_then(|v| v.as_str());
-                st.resolve_working_dir(sid, req)?
+                (
+                    st.resolve_working_dir(sid, req)?,
+                    st.get_active_folders_list(sid),
+                    st.allow_env_files,
+                )
             };
             let mut manifests = serde_json::Map::new();
-            let pkg_path = target_dir.join("package.json");
-            if let Ok(raw) = fs::read_to_string(&pkg_path) {
+            if let Some(raw) = read_manifest_checked(&target_dir, "package.json", &active, allow_env) {
                 if let Ok(pkg) = serde_json::from_str::<Value>(&raw) {
                     manifests.insert(
                         "Node.js (package.json)".to_string(),
@@ -1263,8 +1438,7 @@ pub async fn handle_tool_call(
                     );
                 }
             }
-            let req_path = target_dir.join("requirements.txt");
-            if let Ok(raw) = fs::read_to_string(&req_path) {
+            if let Some(raw) = read_manifest_checked(&target_dir, "requirements.txt", &active, allow_env) {
                 let reqs: Vec<String> = raw
                     .lines()
                     .map(str::trim)
@@ -1273,13 +1447,22 @@ pub async fn handle_tool_call(
                     .collect();
                 manifests.insert("Python (requirements.txt)".to_string(), json!(reqs));
             }
-            if target_dir.join("pyproject.toml").exists() {
+            if fs::symlink_metadata(target_dir.join("pyproject.toml"))
+                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                .unwrap_or(false)
+            {
                 manifests.insert("Python (pyproject.toml)".to_string(), json!("Present"));
             }
-            if target_dir.join("Cargo.toml").exists() {
+            if fs::symlink_metadata(target_dir.join("Cargo.toml"))
+                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                .unwrap_or(false)
+            {
                 manifests.insert("Rust (Cargo.toml)".to_string(), json!("Present"));
             }
-            if target_dir.join("go.mod").exists() {
+            if fs::symlink_metadata(target_dir.join("go.mod"))
+                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                .unwrap_or(false)
+            {
                 manifests.insert("Go (go.mod)".to_string(), json!("Present"));
             }
             let summary = json!({
@@ -1293,7 +1476,7 @@ pub async fn handle_tool_call(
 
         // --- 5. Edit & Undo ---
         "edit" | "edit_file" => {
-            let (resolved, active, root_for_rel, file_path) = {
+            let (resolved, session_root, active, allow_env, root_for_rel, file_path) = {
                 let st = state.lock().unwrap();
                 if st.is_read_only {
                     return Err("Server running in read-only mode.".to_string());
@@ -1317,12 +1500,12 @@ pub async fn handle_tool_call(
                         allow_env: st.allow_env_files,
                     },
                 )?;
-                (resolved, active, st.root_dir.clone(), fp)
+                (resolved, session_root, active, st.allow_env_files, st.root_dir.clone(), fp)
             };
             if is_binary_file(&resolved) {
                 return Err(format!("Cannot edit binary file \"{file_path}\"."));
             }
-            let content = fs::read_to_string(&resolved).map_err(|e| e.to_string())?;
+            let content = read_text_file_checked(&resolved, MAX_READ_BYTES)?;
             let edit_items: Vec<(String, String, bool)> = if let Some(arr) =
                 args.get("edits").and_then(|v| v.as_array()).filter(|a| !a.is_empty())
             {
@@ -1391,6 +1574,14 @@ pub async fn handle_tool_call(
                 false,
             )
             .await?;
+            let resolved = revalidate_for_mutation(
+                &file_path,
+                &session_root,
+                &active,
+                allow_env,
+                false,
+                false,
+            )?;
             atomic_write_file(&resolved, &updated, &active)?;
             {
                 let mut st = state.lock().unwrap();
@@ -1431,13 +1622,14 @@ pub async fn handle_tool_call(
                 edit_count: usize,
             }
 
-            let (planned, active, root_for_rel) = {
+            let (planned, session_root, active, allow_env, root_for_rel) = {
                 let st = state.lock().unwrap();
                 if st.is_read_only {
                     return Err("Server running in read-only mode.".to_string());
                 }
                 let session_root = st.get_session_root_dir(sid);
                 let active = st.get_active_folders_list(sid);
+                let allow_env = st.allow_env_files;
 
                 let mut planned: Vec<PlannedFileEdit> = Vec::with_capacity(files.len());
                 let mut by_key: HashMap<String, usize> = HashMap::new();
@@ -1531,7 +1723,7 @@ pub async fn handle_tool_call(
                     let entry_idx = if let Some(&existing_idx) = by_key.get(&key) {
                         existing_idx
                     } else {
-                        let before = fs::read_to_string(&resolved).map_err(|e| {
+                        let before = read_text_file_checked(&resolved, MAX_READ_BYTES).map_err(|e| {
                             format!("files[{file_idx}] \"{fp}\": {e}. Nothing was written.")
                         })?;
                         let idx = planned.len();
@@ -1567,7 +1759,7 @@ pub async fn handle_tool_call(
                     slot.edit_count += edit_items.len();
                 }
 
-                (planned, active, st.root_dir.clone())
+                (planned, session_root, active, allow_env, st.root_dir.clone())
             };
 
             let detail = planned
@@ -1590,6 +1782,18 @@ pub async fn handle_tool_call(
                 false,
             )
             .await?;
+
+            for item in &planned {
+                revalidate_for_mutation(
+                    &item.display_path,
+                    &session_root,
+                    &active,
+                    allow_env,
+                    false,
+                    false,
+                )
+                .map_err(|e| format!("\"{}\": {e} Nothing was written.", item.display_path))?;
+            }
 
             let mut applied: Vec<PlannedFileEdit> = Vec::with_capacity(planned.len());
             for item in planned {
@@ -1730,8 +1934,16 @@ pub async fn handle_tool_call(
                     assert_writable(&resolved, &active)?;
                     let rel_detail = relative_posix(&root_for_rel, &resolved);
                     gate(state, &mut call_gate, "write", "Create file", &rel_detail, "creates or overwrites a file", false).await?;
+                    let resolved = revalidate_for_mutation(
+                        file_path,
+                        &session_root,
+                        &active,
+                        allow_env,
+                        true,
+                        true,
+                    )?;
                     let before = if resolved.is_file() {
-                        fs::read_to_string(&resolved).ok()
+                        read_text_file_checked(&resolved, MAX_READ_BYTES).ok()
                     } else {
                         None
                     };
@@ -1775,7 +1987,7 @@ pub async fn handle_tool_call(
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| "old_str is required.".to_string())?;
                     let new_str = args.get("new_str").and_then(|v| v.as_str()).unwrap_or("");
-                    let content = fs::read_to_string(&resolved).map_err(|e| e.to_string())?;
+                    let content = read_text_file_checked(&resolved, MAX_READ_BYTES)?;
                     let orig_crlf = content.contains("\r\n");
                     let norm_c = content.replace("\r\n", "\n");
                     let norm_o = old_str.replace("\r\n", "\n");
@@ -1786,6 +1998,14 @@ pub async fn handle_tool_call(
                     assert_writable(&resolved, &active)?;
                     let rel_detail = relative_posix(&root_for_rel, &resolved);
                     gate(state, &mut call_gate, "write", "Edit file", &rel_detail, "changes a file (undo with revert_file)", false).await?;
+                    let resolved = revalidate_for_mutation(
+                        file_path,
+                        &session_root,
+                        &active,
+                        allow_env,
+                        false,
+                        false,
+                    )?;
                     let mut updated = literal_replace(&norm_c, &norm_o, &norm_n, false);
                     if orig_crlf {
                         updated = updated.replace('\n', "\r\n");
@@ -1821,7 +2041,7 @@ pub async fn handle_tool_call(
                     if is_binary_file(&resolved) {
                         return Err(format!("Cannot edit binary file \"{file_path}\"."));
                     }
-                    let content = fs::read_to_string(&resolved).map_err(|e| e.to_string())?;
+                    let content = read_text_file_checked(&resolved, MAX_READ_BYTES)?;
                     let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
                     let mut lines: Vec<String> = content
                         .split('\n')
@@ -1839,6 +2059,14 @@ pub async fn handle_tool_call(
                     assert_writable(&resolved, &active)?;
                     let rel_detail = relative_posix(&root_for_rel, &resolved);
                     gate(state, &mut call_gate, "write", "Insert into file", &rel_detail, "changes a file (undo with revert_file)", false).await?;
+                    let resolved = revalidate_for_mutation(
+                        file_path,
+                        &session_root,
+                        &active,
+                        allow_env,
+                        false,
+                        false,
+                    )?;
                     let updated = lines.join(eol);
                     atomic_write_file(&resolved, &updated, &active)?;
                     {
@@ -1867,7 +2095,7 @@ pub async fn handle_tool_call(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "path parameter is required.".to_string())?;
-            let (resolved, active, root_for_rel) = {
+            let (resolved, session_root, active, allow_env, root_for_rel) = {
                 let st = state.lock().unwrap();
                 if st.is_read_only {
                     return Err("Server running in read-only mode.".to_string());
@@ -1887,7 +2115,7 @@ pub async fn handle_tool_call(
                 if st.undo_history.remaining(&resolved) == 0 {
                     return Err(format!("No undo snapshots available for \"{req_path}\"."));
                 }
-                (resolved, active, st.root_dir.clone())
+                (resolved, session_root, active, st.allow_env_files, st.root_dir.clone())
             };
             let rel_detail = relative_posix(&root_for_rel, &resolved);
             gate(
@@ -1900,8 +2128,16 @@ pub async fn handle_tool_call(
                 false,
             )
             .await?;
+            let resolved = revalidate_for_mutation(
+                req_path,
+                &session_root,
+                &active,
+                allow_env,
+                true,
+                false,
+            )?;
             let before = if resolved.is_file() {
-                fs::read_to_string(&resolved).ok()
+                read_text_file_checked(&resolved, MAX_READ_BYTES).ok()
             } else {
                 None
             };
@@ -2161,7 +2397,6 @@ pub async fn handle_tool_call(
                             || e.short_id.eq_ignore_ascii_case(&conv_q)
                             || e.short_id.eq_ignore_ascii_case(&ctx_q)
                             || e.conversation_id.eq_ignore_ascii_case(q_lower)
-                            || e.id.to_ascii_lowercase().starts_with(q_lower)
                     })
                     .cloned()
             };
@@ -2664,6 +2899,9 @@ pub async fn handle_tool_call(
         }
 
         "select_project_folder" => {
+            if state.lock().unwrap().is_read_only {
+                return Err("Server running in read-only mode.".to_string());
+            }
             let req = args
                 .get("folder_path")
                 .and_then(|v| v.as_str())
@@ -2951,7 +3189,9 @@ pub async fn handle_tool_call(
                 .map(|n| n.max(1) as usize)
                 .unwrap_or(1);
             let end_line = if let Some(lim) = args.get("limit").and_then(|v| v.as_u64()) {
-                (start_line + (lim as usize).saturating_sub(1)).min(total_lines)
+                start_line
+                    .saturating_add((lim as usize).saturating_sub(1))
+                    .min(total_lines)
             } else if let Some(el) = args.get("end_line").and_then(|v| v.as_u64()) {
                 (el as usize).min(total_lines)
             } else {
@@ -3050,13 +3290,14 @@ pub async fn handle_tool_call(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "file_path or path parameter is required.".to_string())?;
-            let (resolved, active, root_for_rel) = {
+            let (resolved, session_root, active, allow_env, root_for_rel) = {
                 let st = state.lock().unwrap();
                 if st.is_read_only {
                     return Err("Server running in read-only mode.".to_string());
                 }
                 let session_root = st.get_session_root_dir(sid);
                 let active = st.get_active_folders_list(sid);
+                let allow_env = st.allow_env_files;
                 let resolved = validate_and_resolve(
                     file_path,
                     &session_root,
@@ -3064,11 +3305,11 @@ pub async fn handle_tool_call(
                     ResolveOptions {
                         allow_non_existent: true,
                         strict_multi_folder_write: true,
-                        allow_env: st.allow_env_files,
+                        allow_env,
                     },
                 )?;
                 assert_writable(&resolved, &active)?;
-                (resolved, active, st.root_dir.clone())
+                (resolved, session_root, active, allow_env, st.root_dir.clone())
             };
             let rel_detail = relative_posix(&root_for_rel, &resolved);
             gate(
@@ -3081,12 +3322,20 @@ pub async fn handle_tool_call(
                 false,
             )
             .await?;
+            let resolved = revalidate_for_mutation(
+                file_path,
+                &session_root,
+                &active,
+                allow_env,
+                true,
+                true,
+            )?;
             let existed_before = resolved.exists();
             let before_content = if existed_before {
                 if resolved.is_dir() {
                     return Err(format!("\"{file_path}\" is a directory."));
                 }
-                Some(fs::read_to_string(&resolved).map_err(|e| e.to_string())?)
+                read_text_file_checked(&resolved, MAX_READ_BYTES).ok()
             } else {
                 None
             };
@@ -3121,13 +3370,14 @@ pub async fn handle_tool_call(
                 .and_then(|v| v.as_array())
                 .filter(|a| !a.is_empty())
                 .ok_or_else(|| "files parameter must be a non-empty array of objects with { path, content }.".to_string())?;
-            let (plan, active, root_for_rel) = {
+            let (plan, session_root, active, allow_env, root_for_rel) = {
                 let st = state.lock().unwrap();
                 if st.is_read_only {
                     return Err("Server running in read-only mode.".to_string());
                 }
                 let session_root = st.get_session_root_dir(sid);
                 let active = st.get_active_folders_list(sid);
+                let allow_env = st.allow_env_files;
                 let mut plan = Vec::with_capacity(files.len());
                 for (idx, item) in files.iter().enumerate() {
                     let fp = item
@@ -3143,19 +3393,19 @@ pub async fn handle_tool_call(
                         ResolveOptions {
                             allow_non_existent: true,
                             strict_multi_folder_write: true,
-                            allow_env: st.allow_env_files,
+                            allow_env,
                         },
                     )
                     .map_err(|e| format!("files[{idx}] \"{fp}\": {e} Nothing was written."))?;
                     assert_writable(&resolved, &active)
                         .map_err(|e| format!("files[{idx}] \"{fp}\": {e} Nothing was written."))?;
                     if resolved.is_dir() {
-                        return Err(format!("files[{idx}] \"{fp}\": is a directory Nothing was written."));
+                        return Err(format!("files[{idx}] \"{fp}\": is a directory. Nothing was written."));
                     }
                     let content = item.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     plan.push((fp.to_string(), resolved, content));
                 }
-                (plan, active, st.root_dir.clone())
+                (plan, session_root, active, allow_env, st.root_dir.clone())
             };
             let detail = plan
                 .iter()
@@ -3165,17 +3415,32 @@ pub async fn handle_tool_call(
             let label = format!("Write {} file{}", plan.len(), if plan.len() == 1 { "" } else { "s" });
             gate(state, &mut call_gate, "write", &label, &detail, "creates or overwrites files (undo with revert_file)", false).await?;
 
+            for (fp, _, _) in &plan {
+                let r = revalidate_for_mutation(fp, &session_root, &active, allow_env, true, true)
+                    .map_err(|e| format!("\"{fp}\": {e} Nothing was written."))?;
+                if r.is_dir() {
+                    return Err(format!("\"{fp}\": is a directory. Nothing was written."));
+                }
+            }
+
             let mut applied: Vec<(String, PathBuf, String, Option<String>)> = Vec::new();
             for (fp, resolved, content) in plan {
                 let before = if resolved.is_file() {
-                    fs::read_to_string(&resolved).ok()
+                    read_text_file_checked(&resolved, MAX_READ_BYTES).ok()
                 } else {
                     None
                 };
                 if let Err(e) = atomic_write_file(&resolved, &content, &active) {
                     for (_, r, _, b) in applied.into_iter().rev() {
                         match b {
-                            None => { let _ = fs::remove_file(&r); }
+                            None => {
+                                let is_sym = fs::symlink_metadata(&r)
+                                    .map(|m| m.file_type().is_symlink())
+                                    .unwrap_or(false);
+                                if !is_sym {
+                                    let _ = fs::remove_file(&r);
+                                }
+                            }
                             Some(prev) => { let _ = atomic_write_file(&r, &prev, &active); }
                         }
                     }
@@ -3218,38 +3483,28 @@ pub async fn handle_tool_call(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "path parameter is required.".to_string())?;
             let recursive = args.get("recursive").and_then(|v| v.as_bool()).unwrap_or(false);
-            let (resolved, active, owning, latch_home) = {
+            let (resolved, sym_meta, session_root, active, configured, root_dir, allow_env, owning, latch_home) = {
                 let st = state.lock().unwrap();
                 if st.is_read_only {
                     return Err("Server running in read-only mode.".to_string());
                 }
                 let session_root = st.get_session_root_dir(sid);
                 let active = st.get_active_folders_list(sid);
-                let resolved = validate_and_resolve(
+                let configured = st.configured_folders.clone();
+                let root_dir = st.root_dir.clone();
+                let allow_env = st.allow_env_files;
+                let (resolved, sym_meta) = revalidate_for_delete(
                     file_path,
                     &session_root,
                     &active,
-                    ResolveOptions {
-                        allow_non_existent: false,
-                        strict_multi_folder_write: false,
-                        allow_env: st.allow_env_files,
-                    },
+                    &configured,
+                    &root_dir,
+                    allow_env,
                 )?;
-                let resolved_key = path_key_lower(&resolved);
-                if resolved_key == path_key_lower(&st.root_dir)
-                    || active.iter().any(|f| path_key_lower(f) == resolved_key)
-                    || st
-                        .configured_folders
-                        .iter()
-                        .any(|f| path_key_lower(f) == resolved_key)
-                {
-                    return Err("Refusing to delete a workspace root folder.".to_string());
-                }
-                let owning = find_owning_folder(&resolved, &active).unwrap_or_else(|| st.root_dir.clone());
-                (resolved, active, owning, st.latch_home_dir.clone())
+                let owning = find_owning_folder(&resolved, &active).unwrap_or_else(|| root_dir.clone());
+                (resolved, sym_meta, session_root, active, configured, root_dir, allow_env, owning, st.latch_home_dir.clone())
             };
-            let meta = fs::metadata(&resolved).map_err(|e| e.to_string())?;
-            let is_dir = meta.is_dir();
+            let is_dir = sym_meta.is_dir();
             if is_dir && !recursive {
                 return Err(format!(
                     "\"{file_path}\" is a directory. Pass recursive: true to delete it and everything inside."
@@ -3280,12 +3535,23 @@ pub async fn handle_tool_call(
                 false,
             )
             .await?;
-            assert_writable(&resolved, &active)?;
+            let (resolved, meta) = revalidate_for_delete(
+                file_path,
+                &session_root,
+                &active,
+                &configured,
+                &root_dir,
+                allow_env,
+            )?;
+            let is_dir_now = meta.is_dir();
+            if is_dir_now != is_dir {
+                return Err("Security Violation: Target type changed during approval; aborting delete.".to_string());
+            }
             let mut deleted_before: Option<String> = None;
             let mut oversized = false;
             if !is_dir && !is_binary_file(&resolved) {
                 if (meta.len() as usize) <= MAX_READ_BYTES {
-                    if let Ok(text) = fs::read_to_string(&resolved) {
+                    if let Ok(text) = read_text_file_checked(&resolved, MAX_READ_BYTES) {
                         state.lock().unwrap().undo_history.save(&resolved, text.clone());
                         deleted_before = Some(text);
                     }
@@ -3361,17 +3627,19 @@ pub async fn handle_tool_call(
                 resolved: PathBuf,
                 owning: PathBuf,
                 is_dir: bool,
-                file_len: u64,
                 bypass_preview: String,
             }
 
-            let (planned, active, latch_home) = {
+            let (planned, session_root, active, configured, root_dir, allow_env, latch_home) = {
                 let st = state.lock().unwrap();
                 if st.is_read_only {
                     return Err("Server running in read-only mode.".to_string());
                 }
                 let session_root = st.get_session_root_dir(sid);
                 let active = st.get_active_folders_list(sid);
+                let configured = st.configured_folders.clone();
+                let root_dir = st.root_dir.clone();
+                let allow_env = st.allow_env_files;
 
                 let mut planned = Vec::with_capacity(raw_items.len());
                 let mut seen: HashSet<String> = HashSet::new();
@@ -3398,45 +3666,27 @@ pub async fn handle_tool_call(
                             "paths[{idx}] is empty or invalid. Nothing was deleted."
                         ));
                     }
-                    let resolved = validate_and_resolve(
+                    let (resolved, meta) = revalidate_for_delete(
                         fp,
                         &session_root,
                         &active,
-                        ResolveOptions {
-                            allow_non_existent: false,
-                            strict_multi_folder_write: false,
-                            allow_env: st.allow_env_files,
-                        },
+                        &configured,
+                        &root_dir,
+                        allow_env,
                     )
                     .map_err(|e| format!("paths[{idx}] \"{fp}\": {e} Nothing was deleted."))?;
-
                     let resolved_key = path_key_lower(&resolved);
-                    if resolved_key == path_key_lower(&st.root_dir)
-                        || active.iter().any(|f| path_key_lower(f) == resolved_key)
-                        || st
-                            .configured_folders
-                            .iter()
-                            .any(|f| path_key_lower(f) == resolved_key)
-                    {
-                        return Err(format!(
-                            "Refusing to delete a workspace root folder (\"{fp}\"). Nothing was deleted."
-                        ));
-                    }
                     if !seen.insert(resolved_key) {
                         continue;
                     }
-                    let meta = fs::metadata(&resolved)
-                        .map_err(|e| format!("paths[{idx}] \"{fp}\": {e}. Nothing was deleted."))?;
                     let is_dir = meta.is_dir();
                     if is_dir && !item_recursive {
                         return Err(format!(
                             "\"{fp}\" is a directory. Pass recursive: true to delete it and everything inside. Nothing was deleted."
                         ));
                     }
-                    assert_writable(&resolved, &active)
-                        .map_err(|e| format!("paths[{idx}] \"{fp}\": {e} Nothing was deleted."))?;
                     let owning = find_owning_folder(&resolved, &active)
-                        .unwrap_or_else(|| st.root_dir.clone());
+                        .unwrap_or_else(|| root_dir.clone());
                     let bypass_preview =
                         get_trash_bypass_reason(&resolved, TRASH_SINGLE_ENTRY_CAP).to_string();
                     planned.push(PlannedDelete {
@@ -3444,12 +3694,11 @@ pub async fn handle_tool_call(
                         resolved,
                         owning,
                         is_dir,
-                        file_len: meta.len(),
                         bypass_preview,
                     });
                 }
 
-                (planned, active, st.latch_home_dir.clone())
+                (planned, session_root, active, configured, root_dir, allow_env, st.latch_home_dir.clone())
             };
 
             let any_bypass = planned.iter().any(|p| !p.bypass_preview.is_empty());
@@ -3485,26 +3734,57 @@ pub async fn handle_tool_call(
             )
             .await?;
 
+            for item in &planned {
+                let (_, meta_now) = revalidate_for_delete(
+                    &item.display_path,
+                    &session_root,
+                    &active,
+                    &configured,
+                    &root_dir,
+                    allow_env,
+                )
+                .map_err(|e| format!("\"{}\": {e} Nothing was deleted.", item.display_path))?;
+                if meta_now.is_dir() != item.is_dir {
+                    return Err(format!(
+                        "Security Violation: \"{}\" changed type during approval. Nothing was deleted.",
+                        item.display_path
+                    ));
+                }
+            }
+
             let mut lines = Vec::with_capacity(planned.len());
             for item in planned {
-                assert_writable(&item.resolved, &active)?;
+                let (reval, meta_now) = revalidate_for_delete(
+                    &item.display_path,
+                    &session_root,
+                    &active,
+                    &configured,
+                    &root_dir,
+                    allow_env,
+                )?;
+                if meta_now.is_dir() != item.is_dir {
+                    return Err(format!(
+                        "Security Violation: \"{}\" changed type during batch delete.",
+                        item.display_path
+                    ));
+                }
                 let mut deleted_before: Option<String> = None;
                 let mut oversized = false;
-                if !item.is_dir && !is_binary_file(&item.resolved) {
-                    if (item.file_len as usize) <= MAX_READ_BYTES {
-                        if let Ok(text) = fs::read_to_string(&item.resolved) {
+                if !item.is_dir && !is_binary_file(&reval) {
+                    if (meta_now.len() as usize) <= MAX_READ_BYTES {
+                        if let Ok(text) = read_text_file_checked(&reval, MAX_READ_BYTES) {
                             state
                                 .lock()
                                 .unwrap()
                                 .undo_history
-                                .save(&item.resolved, text.clone());
+                                .save(&reval, text.clone());
                             deleted_before = Some(text);
                         }
                     } else {
                         oversized = true;
                     }
                 }
-                let trash_res = move_to_trash(&item.resolved, &latch_home, &item.owning)?;
+                let trash_res = move_to_trash(&reval, &latch_home, &item.owning)?;
                 {
                     let mut st = state.lock().unwrap();
                     let sentinel = if oversized {
@@ -3559,7 +3839,9 @@ pub async fn handle_tool_call(
             let ext_filter = args
                 .get("file_extension")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_ascii_lowercase());
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .map(|s| if s.starts_with('.') { s } else { format!(".{s}") });
             let use_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
             let case_insensitive = args
                 .get("case_insensitive")
@@ -3571,7 +3853,12 @@ pub async fn handle_tool_call(
                 } else {
                     query.to_string()
                 };
-                Some(Regex::new(&pat).map_err(|e| format!("Invalid regex pattern: {e}"))?)
+                Some(
+                    RegexBuilder::new(&pat)
+                        .size_limit(10 * 1024 * 1024)
+                        .build()
+                        .map_err(|e| format!("Invalid regex pattern: {e}"))?,
+                )
             } else {
                 None
             };
@@ -3780,7 +4067,19 @@ pub async fn handle_tool_call(
                 if matches!(ext.as_str(), ".js" | ".cjs" | ".mjs") {
                     if disable_shell {
                         results.push(format!("{rel}: skipped (shell execution disabled)"));
+                    } else if is_read_only {
+                        results.push(format!("{rel}: skipped (read-only mode)"));
                     } else {
+                        gate(
+                            state,
+                            &mut call_gate,
+                            "command",
+                            "Run diagnostics",
+                            &format!("node --check {rel}"),
+                            "runs JavaScript syntax diagnostics",
+                            false,
+                        )
+                        .await?;
                         let (ok, out) = run_diag_cmd("node", &["--check", &res_str], cwd).await;
                         results.push(if ok {
                             format!("{rel}: OK (node --check)")
@@ -3791,9 +4090,22 @@ pub async fn handle_tool_call(
                 } else if ext == ".py" {
                     if disable_shell {
                         results.push(format!("{rel}: skipped (shell execution disabled)"));
+                    } else if is_read_only {
+                        results.push(format!("{rel}: skipped (read-only mode)"));
                     } else {
+                        gate(
+                            state,
+                            &mut call_gate,
+                            "command",
+                            "Run diagnostics",
+                            &format!("python -I -B -m py_compile {rel}"),
+                            "runs Python syntax diagnostics in isolated mode",
+                            false,
+                        )
+                        .await?;
                         let (ok, out) =
-                            run_diag_cmd("python", &["-B", "-m", "py_compile", &res_str], cwd).await;
+                            run_diag_cmd("python", &["-I", "-B", "-m", "py_compile", &res_str], cwd)
+                                .await;
                         results.push(if ok {
                             format!("{rel}: OK (py_compile)")
                         } else {
@@ -3978,17 +4290,7 @@ pub async fn handle_tool_call(
                 if is_ro {
                     return Err("Server running in read-only mode.".to_string());
                 }
-                let resolved = validate_and_resolve(
-                    sp,
-                    &sr,
-                    &act,
-                    ResolveOptions {
-                        allow_non_existent: true,
-                        strict_multi_folder_write: true,
-                        allow_env,
-                    },
-                )?;
-                assert_writable(&resolved, &act)?;
+                let resolved = revalidate_for_mutation(sp, &sr, &act, allow_env, true, true)?;
                 let rel_detail = relative_posix(&root_for_rel, &resolved);
                 gate(
                     state,
@@ -4000,14 +4302,15 @@ pub async fn handle_tool_call(
                     false,
                 )
                 .await?;
-                Some(resolved)
+                Some(sp.to_string())
             } else {
                 None
             };
             browser
                 .screenshot(url, full_page, selector, save_path, |_| {
-                    pre_resolved_save
-                        .ok_or_else(|| "Screenshot save path was not resolved.".to_string())
+                    let sp = pre_resolved_save
+                        .ok_or_else(|| "Screenshot save path was not resolved.".to_string())?;
+                    revalidate_for_mutation(&sp, &sr, &act, allow_env, true, true)
                 })
                 .await
         }
@@ -4029,7 +4332,13 @@ pub async fn handle_tool_call(
 
         _ => {
             let hub = state.lock().unwrap().mcp_hub.clone();
-            if hub.has_tool_cached(name) || name.contains("__") {
+            let direct_prefix_match = name.split_once("__").is_some_and(|(prefix, _)| {
+                let summary = hub.summary_text();
+                summary.contains(&format!("({prefix}, stdio, direct"))
+                    || summary.contains(&format!("({prefix}, http, direct"))
+                    || summary.contains(&format!("({prefix}, openai-http, direct"))
+            });
+            if hub.has_tool_cached(name) || direct_prefix_match {
                 hub.call_tool(name, args).await
             } else {
                 Err(format!("Unknown tool: {name}"))
@@ -4175,7 +4484,7 @@ pub async fn process_json_rpc_message(
                         .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("image"))
                         .count() as u64;
                     let img_tok = state.lock().unwrap().context_compactor.image_tokens;
-                    let notice = record_notice(&text_combined, false, img_count * img_tok);
+                    let notice = record_notice(&text_combined, false, img_count.saturating_mul(img_tok));
                     if !notice.is_empty() {
                         if let Some(tb) = blocks.iter_mut().find(|b| b.get("type").and_then(|v| v.as_str()) == Some("text")) {
                             if let Some(old) = tb.get("text").and_then(|v| v.as_str()) {
@@ -4320,7 +4629,7 @@ pub fn handle_control_message(state: &SharedState, msg: &Value) {
                 for f in arr {
                     let Some(s) = f.as_str() else { continue };
                     if let Ok(real) = realpath_clean(Path::new(s)) {
-                        if real.is_dir() {
+                        if real.is_dir() && get_forbidden_sandbox_reason(&real).is_none() {
                             let key = path_key_lower(&real);
                             st.approved_sandbox_folders.insert(key.clone());
                             if !st.configured_folders.iter().any(|x| path_key_lower(x) == key) {
@@ -4339,7 +4648,7 @@ pub fn handle_control_message(state: &SharedState, msg: &Value) {
             if msg.get("forceActive").and_then(|v| v.as_bool()).unwrap_or(false) {
                 if let Some(af) = msg.get("activeFolder").and_then(|v| v.as_str()) {
                     if let Ok(real) = realpath_clean(Path::new(af)) {
-                        if real.is_dir() {
+                        if real.is_dir() && get_forbidden_sandbox_reason(&real).is_none() {
                             st.approved_sandbox_folders.insert(path_key_lower(&real));
                             st.root_dir = real;
                         }
@@ -4618,6 +4927,22 @@ pub fn handle_control_message(state: &SharedState, msg: &Value) {
         "job-eof" => {
             if let Some(id) = msg.get("id").and_then(|v| v.as_str()).map(String::from).or_else(|| msg.get("id").and_then(|v| v.as_u64()).map(|n| n.to_string())) {
                 end_process_input(&mut st, &id);
+            }
+        }
+        "clear-jobs" => {
+            if let Some(ids) = msg.get("ids").and_then(Value::as_array) {
+                let list: Vec<String> = ids
+                    .iter()
+                    .filter_map(|v| {
+                        v.as_str()
+                            .map(String::from)
+                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !list.is_empty() {
+                    clear_finished_processes(&mut st, &list);
+                }
             }
         }
         "snapshot-request" => {
@@ -4948,6 +5273,150 @@ mod tests {
         }
         assert!(!file_a.exists());
         assert!(!file_b.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn blocks_extended_ssrf_ranges_read_overflow_and_resume_prefix_leak() {
+        for bad_ip in [
+            "192.0.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "198.19.255.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "64:ff9b::1",
+            "64:ff9b:1::1",
+            "2002:7f00:1::1",
+            "2001::1",
+            "2001:db8::1",
+            "ff02::1",
+        ] {
+            let ip: IpAddr = bad_ip.parse().unwrap();
+            assert!(is_private_ip(ip), "expected SSRF block for {bad_ip}");
+        }
+        assert!(!is_private_ip("8.8.8.8".parse().unwrap()));
+
+        let base = std::env::temp_dir().join(format!("latch-tools-hardening-{}", unix_ms()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let file = ws.join("sample.txt");
+        fs::write(&file, "line1\nline2\n").unwrap();
+
+        let cfg = McpServerConfig {
+            root_dir: Some(ws.to_string_lossy().into_owned()),
+            read_only: false,
+            approval_mode: "turbo".to_string(),
+            ..Default::default()
+        };
+        let state = Arc::new(Mutex::new(McpState::from_config(&cfg)));
+        let ctx = RequestContext::default();
+
+        // Huge limit in read_file must not overflow or panic.
+        let rf = handle_tool_call(
+            &state,
+            &ctx,
+            "read_file",
+            &json!({ "path": "sample.txt", "start_line": 1, "limit": u64::MAX }),
+        )
+        .await
+        .expect("read_file with u64::MAX limit should succeed");
+        match rf {
+            ToolOutput::Text(t) => assert!(t.contains("line1") && t.contains("line2"), "{t}"),
+            _ => panic!("expected text output"),
+        }
+
+        // inspect_dependencies ignores symlinked requirements.txt escaping workspace.
+        let secret = base.join("secret.txt");
+        fs::write(&secret, "SECRET_TOKEN=xyz\n").unwrap();
+        let req_link = ws.join("requirements.txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&secret, &req_link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&secret, &req_link).is_ok();
+        if linked {
+            let deps = handle_tool_call(&state, &ctx, "inspect_dependencies", &json!({}))
+                .await
+                .unwrap();
+            if let ToolOutput::Text(t) = deps {
+                assert!(!t.contains("SECRET_TOKEN"));
+            }
+        }
+
+        // resume_context must reject partial prefix match on checkpoint ID.
+        let saved = handle_tool_call(
+            &state,
+            &ctx,
+            "compact_context",
+            &json!({ "summary": "Secret milestone summary" }),
+        )
+        .await
+        .unwrap();
+        let saved_text = match saved {
+            ToolOutput::Text(t) => t,
+            _ => panic!("expected text"),
+        };
+        assert!(saved_text.contains("CONV-") || saved_text.contains("Resume"));
+        let err = handle_tool_call(
+            &state,
+            &ctx,
+            "resume_context",
+            &json!({ "checkpoint_id": "1" }),
+        )
+        .await
+        .err()
+        .expect("short prefix must not match checkpoint ID");
+        assert!(err.contains("not found"), "{err}");
+
+        // Unknown hallucinated __ tool name must not claim to invoke external MCP.
+        let unk = handle_tool_call(&state, &ctx, "ghost__tool", &json!({}))
+            .await
+            .err()
+            .unwrap();
+        assert!(unk.contains("Unknown tool"), "{unk}");
+
+        // clear_finished_processes removes exited entries while preserving running ones.
+        {
+            let mut st = state.lock().unwrap();
+            let mk_entry = |id: &str, status: &str| crate::state::ActiveProcessEntry {
+                id: id.to_string(),
+                command: "echo ok".to_string(),
+                cwd: base.to_string_lossy().into_owned(),
+                background: false,
+                pid: None,
+                start_time: 1,
+                end_time: if status == "running" { None } else { Some(2) },
+                status: status.to_string(),
+                code: None,
+                signal: None,
+                output_ring: Vec::new(),
+                partial_line: String::new(),
+                exit_emitted: status != "running",
+                stopped_by_user: false,
+                stdin_open: false,
+                job_id: None,
+                ctrl_tx: None,
+            };
+            st.active_processes
+                .insert("cmd-exited".to_string(), mk_entry("cmd-exited", "exited"));
+            st.active_processes
+                .insert("cmd-running".to_string(), mk_entry("cmd-running", "running"));
+            let removed = clear_finished_processes(
+                &mut st,
+                &["cmd-exited".to_string(), "cmd-running".to_string()],
+            );
+            assert_eq!(removed, 1);
+            let snap = build_snapshot_payload(&mut st);
+            let ids: Vec<&str> = snap["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|c| c["id"].as_str())
+                .collect();
+            assert!(!ids.contains(&"cmd-exited"));
+            assert!(ids.contains(&"cmd-running"));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

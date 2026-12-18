@@ -385,6 +385,7 @@ fn main() {
                                         sound_preset: Some(settings.desktop_notification_preset),
                                         sound_enabled: Some(settings.desktop_notification_sound),
                                         volume: Some(settings.desktop_notification_volume as f64),
+                                        focus_main_window: Some(true),
                                         force: Some(true),
                                         ..NotifyRequest::default()
                                     });
@@ -625,5 +626,38 @@ mod tests {
         .clamped();
         assert_eq!(prefs.left_width, state::persistence::MIN_LEFT_WIDTH);
         assert_eq!(prefs.right_width, state::persistence::MAX_RIGHT_WIDTH);
+    }
+
+    #[::core::prelude::v1::test]
+    fn instance_view_accepts_null_command_and_log_fields() {
+        let payload = json!({
+            "id": "inst-1",
+            "name": "Demo",
+            "logs": [
+                { "seq": null, "ts": null, "source": "system", "level": "info", "message": "hi" }
+            ],
+            "commands": [
+                {
+                    "id": "cmd-1",
+                    "command": "npm run dev",
+                    "cwd": "D:/proj",
+                    "status": "running",
+                    "startTime": null,
+                    "endTime": null,
+                    "code": null,
+                    "output": null,
+                    "outputLength": null,
+                    "outputTruncated": null
+                }
+            ]
+        });
+        let parsed = state::models::InstanceView::from_value(payload)
+            .expect("InstanceView must deserialize commands with null endTime/startTime");
+        assert_eq!(parsed.commands.len(), 1);
+        assert_eq!(parsed.commands[0].ended_at, 0);
+        assert_eq!(parsed.commands[0].started_at, 0);
+        assert!(parsed.commands[0].is_running());
+        assert_eq!(parsed.logs.len(), 1);
+        assert_eq!(parsed.logs[0].ts, 0);
     }
 }

@@ -105,7 +105,7 @@ impl LatchPalette {
             surface_2: rgb(0xececec).into(),
             surface_hover: rgb(0xe5e5e5).into(),
             input_bg: rgb(0xffffff).into(),
-            console_bg: rgb(0x111111).into(),
+            console_bg: rgb(0xf4f4f5).into(),
             border: hsla_rgba(0x000000, 0.085),
             border_strong: hsla_rgba(0x000000, 0.17),
             text: rgb(0x0d0d0d).into(),

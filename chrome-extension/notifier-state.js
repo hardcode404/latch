@@ -31,6 +31,7 @@
     return { watcherId: snapshot.watcherId, watcherStartedAt: snapshot.watcherStartedAt,
       seq: snapshot.seq, route: snapshot.route, turnId: snapshot.turnId, phase: snapshot.phase,
       timestamp: snapshot.timestamp, freezeLock: snapshot.freezeLock, lastSendError: snapshot.lastSendError,
+      workingReason: snapshot.workingReason || '',
       tabFocused: snapshot.tabFocused, platform: snapshot.platform, title: snapshot.title,
       activeIds: [...active], events };
   }

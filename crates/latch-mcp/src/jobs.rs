@@ -51,6 +51,10 @@ pub fn build_shell_command(cmd: &str, cwd: &Path, is_pwsh: bool) -> Command {
     if is_pwsh {
         command.creation_flags(0x0800_0000);
     }
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
     command.current_dir(cwd);
     command.env_clear();
     command.envs(clean_child_env());
@@ -75,19 +79,23 @@ pub fn kill_process_tree_pid(pid: u32) -> bool {
     }
     #[cfg(not(windows))]
     {
-        StdCommand::new("kill")
+        let group_ok = StdCommand::new("kill")
             .args(["-TERM", &format!("-{pid}")])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .map(|s| s.success())
-            .unwrap_or_else(|_| {
-                StdCommand::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false)
-            })
+            .unwrap_or(false);
+        if group_ok {
+            return true;
+        }
+        StdCommand::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
     }
 }
 
@@ -235,6 +243,22 @@ pub fn prune_finished_jobs(st: &mut crate::state::McpState) {
     let cutoff = unix_ms().saturating_sub(30 * 60 * 1000);
     st.background_jobs
         .retain(|_, j| j.status == "running" || j.end_time.map(|t| t >= cutoff).unwrap_or(true));
+}
+
+pub fn clear_finished_processes(st: &mut crate::state::McpState, ids: &[String]) -> usize {
+    let mut removed = 0usize;
+    for id in ids {
+        let should_remove = st
+            .active_processes
+            .get(id)
+            .map(|p| p.status != "running")
+            .unwrap_or(false);
+        if should_remove {
+            st.active_processes.remove(id);
+            removed += 1;
+        }
+    }
+    removed
 }
 
 pub fn reconcile_running_processes(st: &mut crate::state::McpState) -> usize {
@@ -580,12 +604,13 @@ pub async fn run_foreground_command(
         let id_c = cmd_id.clone();
         let pj_c = promoted_job_id.clone();
         tokio::spawn(async move {
+            let mut ctrl_closed = false;
             let exit_code: Option<i32> = loop {
                 tokio::select! {
                     status = child.wait() => {
                         break status.ok().and_then(|s| s.code());
                     }
-                    msg = ctrl_rx.recv() => {
+                    msg = ctrl_rx.recv(), if !ctrl_closed => {
                         match msg {
                             Some(ProcControlMsg::Input(data)) => {
                                 if let Some(ref mut s) = stdin {
@@ -603,7 +628,9 @@ pub async fn run_foreground_command(
                                 }
                                 let _ = child.kill().await;
                             }
-                            None => {}
+                            None => {
+                                ctrl_closed = true;
+                            }
                         }
                     }
                 }
@@ -925,12 +952,13 @@ pub fn start_background_job(
     let st_c = state.clone();
     let id_c = activity_id.clone();
     tokio::spawn(async move {
+        let mut ctrl_closed = false;
         let exit_code: Option<i32> = loop {
             tokio::select! {
                 status = child.wait() => {
                     break status.ok().and_then(|s| s.code());
                 }
-                msg = ctrl_rx.recv() => {
+                msg = ctrl_rx.recv(), if !ctrl_closed => {
                     match msg {
                         Some(ProcControlMsg::Input(data)) => {
                             if let Some(ref mut s) = stdin {
@@ -948,7 +976,9 @@ pub fn start_background_job(
                             }
                             let _ = child.kill().await;
                         }
-                        None => {}
+                        None => {
+                            ctrl_closed = true;
+                        }
                     }
                 }
             }

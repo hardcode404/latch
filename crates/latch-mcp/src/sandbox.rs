@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -199,11 +200,21 @@ fn sensitive_regexes() -> &'static [Regex] {
     })
 }
 
+static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn normalize_sensitive_basename(base_name: &str) -> &str {
+    let no_stream = base_name.split(':').next().unwrap_or(base_name);
+    no_stream.trim_end_matches(['.', ' '])
+}
+
 pub fn is_sensitive_name(base_name: &str, allow_env: bool) -> bool {
     if allow_env {
         return false;
     }
-    sensitive_regexes().iter().any(|re| re.is_match(base_name))
+    let normalized = normalize_sensitive_basename(base_name);
+    sensitive_regexes()
+        .iter()
+        .any(|re| re.is_match(base_name) || re.is_match(normalized))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -399,7 +410,9 @@ pub fn assert_writable(resolved: &Path, active_folders: &[PathBuf]) -> Result<()
         .unwrap_or_else(|| PathBuf::from("."));
     if let Some(rel) = relative_path(&owner, resolved) {
         for comp in rel.components() {
-            if comp.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git") {
+            let seg = comp.as_os_str().to_string_lossy();
+            let clean_seg = normalize_sensitive_basename(&seg);
+            if clean_seg.eq_ignore_ascii_case(".git") {
                 return Err("Security Violation: Writing inside the .git folder is blocked (hooks/config there can execute code). Use git commands instead.".to_string());
             }
         }
@@ -421,6 +434,24 @@ pub fn atomic_write_file(
     let parent = resolved
         .parent()
         .ok_or_else(|| format!("Invalid parent directory for {}", resolved.display()))?;
+    // Verify the nearest existing ancestor before creating any subdirectories so a symlink
+    // pointing at `.git` (or outside the workspace) cannot trigger `create_dir_all` inside it.
+    let mut ancestor = parent;
+    while !ancestor.exists() {
+        match ancestor.parent() {
+            Some(p) if p != ancestor => ancestor = p,
+            _ => break,
+        }
+    }
+    let real_ancestor = realpath_clean(ancestor)
+        .map_err(|e| format!("Security Violation: Could not verify parent directory: {e}"))?;
+    if !is_inside_folders(&real_ancestor, active_folders) {
+        return Err(
+            "Security Violation: Target parent directory resolves outside active workspace folders."
+                .to_string(),
+        );
+    }
+    assert_writable(&real_ancestor, active_folders)?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let real_parent = realpath_clean(parent)
         .map_err(|e| format!("Security Violation: Could not verify parent directory: {e}"))?;
@@ -430,9 +461,11 @@ pub fn atomic_write_file(
                 .to_string(),
         );
     }
+    assert_writable(&real_parent, active_folders)?;
     let base = path_basename(resolved);
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
-        ".{base}.latch-{}-{}.tmp",
+        ".{base}.latch-{}-{}-{seq}.tmp",
         std::process::id(),
         unix_ms()
     ));
@@ -969,5 +1002,48 @@ mod tests {
         );
         let big = "x".repeat(MAX_DIFF_BYTES + 10);
         assert_eq!(compute_line_diff_counts(None, Some(&big)), (None, None));
+    }
+
+    #[test]
+    fn blocks_windows_trailing_dots_spaces_ads_and_git_aliases() {
+        for secret in [
+            ".env ",
+            ".env.",
+            ".env::$DATA",
+            ".env.local ",
+            "credentials.json ",
+            "credentials.json.",
+            "id_rsa:stream",
+            "server.pem ",
+            "private.key.",
+        ] {
+            assert!(is_sensitive_name(secret, false), "expected block for {secret:?}");
+        }
+
+        let tmp = std::env::temp_dir().join(format!("latch-git-alias-{}", unix_ms()));
+        let folders = vec![tmp.clone()];
+        for bad in [
+            tmp.join(".git").join("hooks").join("pre-commit"),
+            tmp.join(".git ").join("config"),
+            tmp.join(".git.").join("HEAD"),
+            tmp.join(".git::$DATA").join("config"),
+        ] {
+            assert!(assert_writable(&bad, &folders).is_err(), "expected git write block for {bad:?}");
+        }
+
+        // Also test atomic_write_file through a directory symlink to `.git/hooks` when permitted.
+        let hooks = tmp.join(".git").join("hooks");
+        let link = tmp.join("hooks_link");
+        if fs::create_dir_all(&hooks).is_ok() {
+            #[cfg(unix)]
+            let linked = std::os::unix::fs::symlink(&hooks, &link).is_ok();
+            #[cfg(windows)]
+            let linked = std::os::windows::fs::symlink_dir(&hooks, &link).is_ok();
+            if linked {
+                let target = link.join("pre-commit");
+                assert!(atomic_write_file(&target, "#!/bin/sh\n", &folders).is_err());
+            }
+            let _ = fs::remove_dir_all(&tmp);
+        }
     }
 }

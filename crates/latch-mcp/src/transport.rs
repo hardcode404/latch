@@ -194,16 +194,73 @@ fn is_local_host(host: &str) -> bool {
     bare
 }
 
-fn compute_origin(headers: &HeaderMap) -> (String, String, String) {
-    let raw_host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get("host"))
+fn redact_uri_for_log(uri: &Uri) -> String {
+    let path = uri.path();
+    let Some(query) = uri.query() else {
+        return path.to_string();
+    };
+    let redacted_pairs: Vec<String> = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) => {
+                let k_dec = percent_decode(k).to_ascii_lowercase();
+                if matches!(k_dec.as_str(), "token" | "apikey" | "auth") {
+                    format!("{k}=[REDACTED]")
+                } else {
+                    format!("{k}={v}")
+                }
+            }
+            None => pair.to_string(),
+        })
+        .collect();
+    if redacted_pairs.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", redacted_pairs.join("&"))
+    }
+}
+
+fn used_query_auth(headers: &HeaderMap, query: &HashMap<String, String>) -> bool {
+    let has_header = headers
+        .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .split(',')
-        .next()
-        .unwrap_or("")
-        .trim();
+        .is_some_and(|s| !s.trim().is_empty())
+        || headers
+            .get("x-latch-token")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| !s.trim().is_empty())
+        || headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| !s.trim().is_empty());
+    if has_header {
+        return false;
+    }
+    ["token", "apiKey", "auth"].iter().any(|k| {
+        query
+            .get(*k)
+            .is_some_and(|v| !v.trim().is_empty())
+    })
+}
+
+fn compute_origin(headers: &HeaderMap) -> (String, String, String) {
+    let trust_proxy = std::env::var("LATCH_TRUST_PROXY_HEADERS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let raw_host = if trust_proxy {
+        headers
+            .get("x-forwarded-host")
+            .or_else(|| headers.get("host"))
+    } else {
+        headers.get("host")
+    }
+    .and_then(|v| v.to_str().ok())
+    .unwrap_or("")
+    .rsplit(',')
+    .next()
+    .unwrap_or("")
+    .trim();
     let host = if is_valid_host_header(raw_host) {
         raw_host.to_string()
     } else {
@@ -212,7 +269,7 @@ fn compute_origin(headers: &HeaderMap) -> (String, String, String) {
     let raw_proto = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
+        .and_then(|s| s.rsplit(',').next())
         .map(str::trim)
         .unwrap_or("");
     let proto = if raw_proto.eq_ignore_ascii_case("https") {
@@ -228,6 +285,108 @@ fn compute_origin(headers: &HeaderMap) -> (String, String, String) {
     (proto, host, origin)
 }
 
+fn sanitize_log_field(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn sanitize_referer_for_log(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let no_query = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed);
+    sanitize_log_field(no_query, 160)
+}
+
+fn extract_caller_summary(peer_addr: SocketAddr, headers: &HeaderMap) -> String {
+    let peer_ip = peer_addr.ip();
+    let mut parts = Vec::with_capacity(6);
+
+    let forwarded_ip = if peer_ip.is_loopback() {
+        headers
+            .get("cf-connecting-ip")
+            .or_else(|| headers.get("true-client-ip"))
+            .and_then(|v| v.to_str().ok())
+            .map(|s| sanitize_log_field(s, 64))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                headers
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.split(',').next())
+                    .map(|s| sanitize_log_field(s, 64))
+                    .filter(|s| !s.is_empty())
+            })
+    } else {
+        None
+    };
+
+    if let Some(ref client) = forwarded_ip {
+        if client != &peer_ip.to_string() {
+            parts.push(format!("client={client}"));
+        }
+        parts.push(format!("peer={peer_ip}"));
+    } else {
+        parts.push(format!("ip={peer_ip}"));
+    }
+
+    if peer_ip.is_loopback() {
+        if let Some(ts_user) = headers
+            .get("tailscale-user-login")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| sanitize_log_field(s, 80))
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("ts-user={ts_user}"));
+        }
+    }
+
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| sanitize_log_field(s, 120))
+        .unwrap_or_default();
+    if !host.is_empty() {
+        parts.push(format!("host={host}"));
+    }
+
+    if let Some(origin) = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| sanitize_log_field(s, 120))
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("origin={origin}"));
+    } else if let Some(referer) = headers
+        .get("referer")
+        .and_then(|v| v.to_str().ok())
+        .map(sanitize_referer_for_log)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("referer={referer}"));
+    }
+
+    if let Some(ua) = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| sanitize_log_field(s, 100))
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("ua=\"{ua}\""));
+    }
+
+    parts.join(" ")
+}
+
 async fn handle_http_request(
     State(state): State<SharedState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
@@ -238,6 +397,7 @@ async fn handle_http_request(
     let path = uri.path().to_string();
     let headers = req.headers().clone();
     let query = parse_query_params(&uri);
+    let caller = extract_caller_summary(peer_addr, &headers);
 
     let expected_token = state.lock().unwrap().auth_token.clone();
     let allow_cors = expected_token.as_deref().is_some_and(|t| !t.is_empty());
@@ -255,16 +415,15 @@ async fn handle_http_request(
         let accept = headers
             .get("accept")
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("*/*");
-        let host = headers
-            .get("host")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+            .map(|s| sanitize_log_field(s, 80))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "*/*".to_string());
+        let safe_uri = redact_uri_for_log(&uri);
         let log_line = format!(
-            "[HTTP] {} {} {} (Accept: {accept}) host: {host}\n",
+            "[HTTP] {} {} {} {caller} accept={accept}\n",
             format_iso_utc(unix_ms()),
             method,
-            uri
+            safe_uri
         );
         state.lock().unwrap().append_request_log(&log_line);
     }
@@ -300,23 +459,30 @@ async fn handle_http_request(
         } else {
             Body::from(bytes)
         };
-        let resp = Response::builder()
+        let mut builder = Response::builder()
             .status(StatusCode::OK)
-            .header(CONTENT_TYPE, mime)
+            .header(CONTENT_TYPE, &mime)
             .header(CONTENT_LENGTH, len.to_string())
             .header(CACHE_CONTROL, "public, max-age=300")
-            .header("Cross-Origin-Resource-Policy", "cross-origin")
-            .body(body)
-            .unwrap();
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Cross-Origin-Resource-Policy", "cross-origin");
+        if mime == "image/svg+xml" {
+            builder = builder.header(
+                "Content-Security-Policy",
+                "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+            );
+        }
+        let resp = builder.body(body).unwrap();
         return with_cors_headers_opt(resp, true);
     }
 
     if !authed {
+        let safe_path = sanitize_log_field(&path, 160);
         let line = format!(
-            "[401-UNAUTHORIZED] {} {} {}\n",
+            "[401-UNAUTHORIZED] {} {} {} {caller}\n",
             format_iso_utc(unix_ms()),
             method,
-            path
+            safe_path
         );
         state.lock().unwrap().append_request_log(&line);
         let mut resp = json_response(
@@ -338,8 +504,9 @@ async fn handle_http_request(
         if accept.contains("text/event-stream") {
             let (proto, host, _origin) = compute_origin(&headers);
             let session_id = generate_uuid_v4();
+            let include_query_token = used_query_auth(&headers, &query);
             let token_param = match expected_token.as_deref() {
-                Some(t) if !t.is_empty() => format!("&token={t}"),
+                Some(t) if include_query_token && !t.is_empty() => format!("&token={t}"),
                 _ => String::new(),
             };
             let endpoint_uri = format!("{proto}://{host}/mcp?sessionId={session_id}{token_param}");
@@ -742,11 +909,12 @@ async fn handle_http_request(
         }
     }
 
+    let safe_path = sanitize_log_field(&path, 160);
     let nf_line = format!(
-        "[404-NOT-FOUND] {} {} {}\n",
+        "[404-NOT-FOUND] {} {} {} {caller}\n",
         format_iso_utc(unix_ms()),
         method,
-        path
+        safe_path
     );
     state.lock().unwrap().append_request_log(&nf_line);
     json_response(StatusCode::NOT_FOUND, json!({ "error": "Not found" }), allow_cors)
@@ -949,4 +1117,68 @@ pub async fn run_stdio_server(state: SharedState) -> i32 {
     hub.close_all().await;
     browser.close().await;
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_tokens_in_logs_and_ignores_untrusted_forwarded_host() {
+        let uri: Uri = "/mcp?sessionId=abc&token=supersecret123&apiKey=k99&ok=1"
+            .parse()
+            .unwrap();
+        let redacted = redact_uri_for_log(&uri);
+        assert!(!redacted.contains("supersecret123"));
+        assert!(!redacted.contains("k99"));
+        assert!(redacted.contains("sessionId=abc"));
+        assert!(redacted.contains("token=[REDACTED]"));
+        assert!(redacted.contains("apiKey=[REDACTED]"));
+        assert!(redacted.contains("ok=1"));
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("host", HeaderValue::from_static("127.0.0.1:3737"));
+        hdrs.insert("x-forwarded-host", HeaderValue::from_static("evil.example"));
+        let (_proto, host, origin) = compute_origin(&hdrs);
+        assert_eq!(host, "127.0.0.1:3737");
+        assert_eq!(origin, "http://127.0.0.1:3737");
+
+        let mut q = HashMap::new();
+        q.insert("token".to_string(), "sec".to_string());
+        assert!(used_query_auth(&HeaderMap::new(), &q));
+        let mut auth_hdr = HeaderMap::new();
+        auth_hdr.insert("authorization", HeaderValue::from_static("Bearer sec"));
+        assert!(!used_query_auth(&auth_hdr, &q));
+    }
+
+    #[test]
+    fn caller_summary_respects_loopback_forwarding_and_sanitizes_headers() {
+        let loop_peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let mut cf_hdrs = HeaderMap::new();
+        cf_hdrs.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.42"));
+        cf_hdrs.insert("host", HeaderValue::from_static("demo.trycloudflare.com"));
+        cf_hdrs.insert("origin", HeaderValue::from_static("https://claude.ai"));
+        cf_hdrs.insert(
+            "referer",
+            HeaderValue::from_static("https://gemini.google.com/app?token=leakme"),
+        );
+        cf_hdrs.insert("user-agent", HeaderValue::from_static("TestAgent/1.0"));
+        let summary = extract_caller_summary(loop_peer, &cf_hdrs);
+        assert!(summary.contains("client=203.0.113.42"), "{summary}");
+        assert!(summary.contains("peer=127.0.0.1"), "{summary}");
+        assert!(summary.contains("host=demo.trycloudflare.com"), "{summary}");
+        assert!(summary.contains("origin=https://claude.ai"), "{summary}");
+        assert!(summary.contains("ua=\"TestAgent/1.0\""), "{summary}");
+
+        // Non-loopback clients must not spoof forwarded IPs.
+        let lan_peer: SocketAddr = "192.168.1.50:55555".parse().unwrap();
+        let lan_summary = extract_caller_summary(lan_peer, &cf_hdrs);
+        assert!(lan_summary.contains("ip=192.168.1.50"), "{lan_summary}");
+        assert!(!lan_summary.contains("client=203.0.113.42"), "{lan_summary}");
+
+        // Control chars and query tokens in referer must be stripped.
+        assert!(!sanitize_log_field("bad\r\nforged\tline", 100).contains('\n'));
+        let safe_ref = sanitize_referer_for_log("https://example.com/path?token=secret#frag");
+        assert_eq!(safe_ref, "https://example.com/path");
+    }
 }

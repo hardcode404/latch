@@ -256,6 +256,8 @@ pub enum ParentControlMsg {
     JobInput { id: String, data: String },
     #[serde(rename = "job-eof")]
     JobEof { id: String },
+    #[serde(rename = "clear-jobs")]
+    ClearJobs { ids: Vec<String> },
     #[serde(other)]
     Other,
 }

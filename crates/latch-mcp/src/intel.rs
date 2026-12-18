@@ -173,7 +173,13 @@ fn scan_skill_dir(
     out_map: &mut HashMap<String, SkillInfo>,
     project_folder: &str,
 ) {
-    let Ok(entries) = fs::read_dir(dir_path) else {
+    let Ok(canon_root) = fs::canonicalize(dir_path) else {
+        return;
+    };
+    if !canon_root.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&canon_root) else {
         return;
     };
     for entry in entries.flatten() {
@@ -185,6 +191,9 @@ fn scan_skill_dir(
         let Ok(ft) = entry.file_type() else {
             continue;
         };
+        if ft.is_symlink() {
+            continue;
+        }
         let fallback_name = ent_name
             .strip_suffix(".md")
             .or_else(|| ent_name.strip_suffix(".MD"))
@@ -211,13 +220,20 @@ fn scan_skill_dir(
         let Some(skill_file) = skill_file else {
             continue;
         };
-        let Ok(meta) = fs::metadata(&skill_file) else {
+        let Ok(canon_file) = fs::canonicalize(&skill_file) else {
+            continue;
+        };
+        // Refuse symlinked/junctioned skill dirs or SKILL.md files escaping the skill root.
+        if !canon_file.starts_with(&canon_root) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&canon_file) else {
             continue;
         };
         if !meta.is_file() || meta.len() > 256 * 1024 {
             continue;
         }
-        let Ok(content) = fs::read_to_string(&skill_file) else {
+        let Ok(content) = fs::read_to_string(&canon_file) else {
             continue;
         };
         let (name, description) = parse_skill_frontmatter(&content, &fallback_name);
@@ -328,7 +344,16 @@ pub fn read_skill_content(
     let mut matched = skills.into_iter().find(|s| {
         s.id == q || s.name.eq_ignore_ascii_case(&q) || s.file_path.eq_ignore_ascii_case(&q)
     })?;
-    let raw = fs::read_to_string(&matched.file_path).ok()?;
+    let canon_root = fs::canonicalize(&matched.source_dir).ok()?;
+    let canon_file = fs::canonicalize(&matched.file_path).ok()?;
+    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+        return None;
+    }
+    let meta = fs::metadata(&canon_file).ok()?;
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return None;
+    }
+    let raw = fs::read_to_string(&canon_file).ok()?;
     let content = if raw.chars().count() > MAX_SKILL_CHARS {
         format!("{}\n…(truncated)", clip_chars(&raw, MAX_SKILL_CHARS))
     } else {
@@ -345,6 +370,12 @@ pub fn discover_project_rules(project_dirs: &[PathBuf]) -> Vec<ProjectRuleInfo> 
         if !dir.exists() {
             continue;
         }
+        let Ok(canon_dir) = fs::canonicalize(dir) else {
+            continue;
+        };
+        if !canon_dir.is_dir() {
+            continue;
+        }
         let norm = normalize_lexical(dir);
         let folder_str = norm.to_string_lossy().into_owned();
         for rel in RULE_CANDIDATES {
@@ -353,13 +384,19 @@ pub fn discover_project_rules(project_dirs: &[PathBuf]) -> Vec<ProjectRuleInfo> 
             if seen_files.contains(&file_key) {
                 continue;
             }
-            let Ok(meta) = fs::metadata(&full) else {
+            let Ok(canon_file) = fs::canonicalize(&full) else {
                 continue;
             };
-            if !meta.is_file() {
+            if !canon_file.starts_with(&canon_dir) {
                 continue;
             }
-            let Ok(raw) = fs::read_to_string(&full) else {
+            let Ok(meta) = fs::metadata(&canon_file) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > 1024 * 1024 {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&canon_file) else {
                 continue;
             };
             seen_files.insert(file_key);
@@ -921,6 +958,31 @@ mod tests {
         )
         .unwrap();
         assert!(loaded.content.unwrap().contains("Project body"));
+
+        // Symlinked rule/skill escaping the project root must be ignored when symlinks are allowed.
+        let secret = base.join("outside_secret.txt");
+        fs::write(&secret, "TOP_SECRET_VALUE").unwrap();
+        let bad_skill_dir = proj.join(".latch").join("skills").join("evil-skill");
+        fs::create_dir_all(&bad_skill_dir).unwrap();
+        let bad_rule = proj.join("AGENTS.md");
+        #[cfg(unix)]
+        let linked_rule = std::os::unix::fs::symlink(&secret, &bad_rule).is_ok();
+        #[cfg(windows)]
+        let linked_rule = std::os::windows::fs::symlink_file(&secret, &bad_rule).is_ok();
+        #[cfg(unix)]
+        let linked_skill =
+            std::os::unix::fs::symlink(&secret, bad_skill_dir.join("SKILL.md")).is_ok();
+        #[cfg(windows)]
+        let linked_skill =
+            std::os::windows::fs::symlink_file(&secret, bad_skill_dir.join("SKILL.md")).is_ok();
+        if linked_rule {
+            let rules = discover_project_rules(std::slice::from_ref(&proj));
+            assert!(!rules.iter().any(|r| r.content.contains("TOP_SECRET_VALUE")));
+        }
+        if linked_skill {
+            let skills = discover_skills(std::slice::from_ref(&proj), &[]);
+            assert!(!skills.iter().any(|s| s.id == "evil-skill"));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

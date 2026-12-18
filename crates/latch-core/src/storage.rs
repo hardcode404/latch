@@ -44,7 +44,10 @@ impl Drop for GitInflightGuard {
 
 fn run_git_probe_with_timeout(dir: &Path, args: &[&str], timeout: Duration) -> Option<String> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-C")
         .arg(dir)
         .args(args)
         .stdin(Stdio::null())
@@ -985,19 +988,25 @@ pub fn discover_project_rules(folders: &[String]) -> Vec<Value> {
     let mut seen: HashSet<String> = HashSet::new();
     for raw in folders {
         let dir = PathBuf::from(resolve_path_string(raw));
-        if !dir.is_dir() {
+        let Ok(canon_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !canon_dir.is_dir() {
             continue;
         }
         for rel in RULE_FILES {
             let full = dir.join(rel);
-            if !full.is_file() {
+            let Ok(canon_file) = fs::canonicalize(&full) else {
+                continue;
+            };
+            if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
                 continue;
             }
             let key = full.to_string_lossy().to_lowercase();
             if !seen.insert(key) {
                 continue;
             }
-            let content = fs::read_to_string(&full).unwrap_or_default();
+            let content = fs::read_to_string(&canon_file).unwrap_or_default();
             let size = content.len();
             let preview: String = content.chars().take(240).collect();
             let full_str = full.to_string_lossy().into_owned();
@@ -1083,7 +1092,7 @@ fn parse_skill_frontmatter(md: &str, fallback_id: &str) -> (String, String) {
     (name, desc)
 }
 
-pub fn discover_skills(folders: &[String], extra_dirs: &[String]) -> Vec<Value> {
+fn discover_skills_entries(folders: &[String], extra_dirs: &[String]) -> Vec<(Value, PathBuf)> {
     let mut skill_roots: Vec<(PathBuf, &str, String)> = Vec::new();
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         let h = PathBuf::from(home);
@@ -1109,12 +1118,15 @@ pub fn discover_skills(folders: &[String], extra_dirs: &[String]) -> Vec<Value> 
         }
     }
 
-    let mut by_id: HashMap<String, Value> = HashMap::new();
+    let mut by_id: HashMap<String, (Value, PathBuf)> = HashMap::new();
     for (root, scope, proj_folder) in skill_roots {
-        if !root.is_dir() {
+        let Ok(canon_root) = fs::canonicalize(&root) else {
+            continue;
+        };
+        if !canon_root.is_dir() {
             continue;
         }
-        let Ok(entries) = fs::read_dir(&root) else {
+        let Ok(entries) = fs::read_dir(&canon_root) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -1123,7 +1135,11 @@ pub fn discover_skills(folders: &[String], extra_dirs: &[String]) -> Vec<Value> 
                 continue;
             }
             let skill_md = p.join("SKILL.md");
-            if !skill_md.is_file() {
+            let Ok(canon_file) = fs::canonicalize(&skill_md) else {
+                continue;
+            };
+            // Refuse symlinked skill directories or SKILL.md files that escape the skill root.
+            if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
                 continue;
             }
             let id = p
@@ -1133,42 +1149,56 @@ pub fn discover_skills(folders: &[String], extra_dirs: &[String]) -> Vec<Value> 
             if id.is_empty() {
                 continue;
             }
-            let raw = fs::read_to_string(&skill_md).unwrap_or_default();
+            let raw = fs::read_to_string(&canon_file).unwrap_or_default();
             let (name, description) = parse_skill_frontmatter(&raw, &id);
             by_id.insert(
                 id.to_lowercase(),
-                json!({
-                    "id": id,
-                    "name": name,
-                    "description": description,
-                    "scope": scope,
-                    "path": skill_md.to_string_lossy(),
-                    "projectFolder": proj_folder
-                }),
+                (
+                    json!({
+                        "id": id,
+                        "name": name,
+                        "description": description,
+                        "scope": scope,
+                        "path": skill_md.to_string_lossy(),
+                        "projectFolder": proj_folder
+                    }),
+                    canon_root.clone(),
+                ),
             );
         }
     }
-    let mut list: Vec<Value> = by_id.into_values().collect();
+    let mut list: Vec<(Value, PathBuf)> = by_id.into_values().collect();
     list.sort_by(|a, b| {
-        a.get("id")
+        a.0.get("id")
             .and_then(Value::as_str)
             .unwrap_or("")
-            .cmp(b.get("id").and_then(Value::as_str).unwrap_or(""))
+            .cmp(b.0.get("id").and_then(Value::as_str).unwrap_or(""))
     });
     list
 }
 
+pub fn discover_skills(folders: &[String], extra_dirs: &[String]) -> Vec<Value> {
+    discover_skills_entries(folders, extra_dirs)
+        .into_iter()
+        .map(|(v, _)| v)
+        .collect()
+}
+
 pub fn read_skill_detail(folders: &[String], extra_dirs: &[String], skill_id: &str) -> Option<Value> {
     let target = skill_id.trim().to_lowercase();
-    let skills = discover_skills(folders, extra_dirs);
-    let found = skills.into_iter().find(|s| {
+    let skills = discover_skills_entries(folders, extra_dirs);
+    let (found, canon_root) = skills.into_iter().find(|(s, _)| {
         s.get("id")
             .and_then(Value::as_str)
             .map(|v| v.to_lowercase() == target)
             .unwrap_or(false)
     })?;
     let path = found.get("path").and_then(Value::as_str)?;
-    let content = fs::read_to_string(path).ok()?;
+    let canon_file = fs::canonicalize(path).ok()?;
+    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+        return None;
+    }
+    let content = fs::read_to_string(&canon_file).ok()?;
     let mut out = found;
     if let Some(obj) = out.as_object_mut() {
         obj.insert("content".to_string(), json!(content));

@@ -719,7 +719,9 @@
       settings: { brandTitle: 'Latch', theme: 'dark', contextBudgetTokens: 512000, contextWarnPct: 70, contextUrgentPct: 90 },
       session: null,
       sse: null,
-      pendingConfirm: null
+      pendingConfirm: null,
+      convDetailReqSeq: 0,
+      lastSseAuthCheckAt: 0
     };
 
     const $ = (id) => document.getElementById(id);
@@ -782,8 +784,24 @@
       catch (e) { return '—'; }
     }
 
+    function sanitizeLogLevel(level) {
+      const l = String(level || '').toLowerCase();
+      return (l === 'error' || l === 'warn' || l === 'info') ? l : '';
+    }
+
     function maskUrl(url) {
-      return String(url || '').replace(/([?&]token=)([^&]+)/i, '$1••••••••••••');
+      return String(url || '').replace(/([?&](?:token|apiKey|auth)=)([^&]+)/gi, '$1••••••••••••');
+    }
+
+    async function runActionButton(btn, fn) {
+      if (btn) btn.disabled = true;
+      try {
+        await fn();
+      } catch (err) {
+        showToast((err && err.message) || 'Action failed');
+      } finally {
+        if (btn && btn.isConnected) btn.disabled = false;
+      }
     }
 
     let toastTimer = null;
@@ -805,8 +823,8 @@
           return true;
         }
       } catch (e) {}
+      const ta = document.createElement('textarea');
       try {
-        const ta = document.createElement('textarea');
         ta.value = str;
         ta.setAttribute('readonly', '');
         ta.style.position = 'fixed';
@@ -814,11 +832,11 @@
         document.body.appendChild(ta);
         ta.select();
         ta.setSelectionRange(0, str.length);
-        const ok = document.execCommand('copy');
-        document.body.removeChild(ta);
-        return ok;
+        return document.execCommand('copy');
       } catch (e) {
         return false;
+      } finally {
+        if (ta.parentNode) ta.parentNode.removeChild(ta);
       }
     }
 
@@ -864,8 +882,16 @@
         try { await fn(); } catch (err) { showToast(err.message || 'Action failed'); }
       }
     };
-    $('btnCloseSheet').onclick = () => $('convSheet').classList.add('hidden');
-    $('convSheet').onclick = (e) => { if (e.target === $('convSheet')) $('convSheet').classList.add('hidden'); };
+    $('btnCloseSheet').onclick = () => {
+      state.convDetailReqSeq += 1;
+      $('convSheet').classList.add('hidden');
+    };
+    $('convSheet').onclick = (e) => {
+      if (e.target === $('convSheet')) {
+        state.convDetailReqSeq += 1;
+        $('convSheet').classList.add('hidden');
+      }
+    };
     $('confirmSheet').onclick = (e) => { if (e.target === $('confirmSheet')) $('confirmSheet').classList.add('hidden'); };
 
     function getSelectedInstance() {
@@ -907,7 +933,7 @@
         }
         sel.innerHTML = state.instances.map((i) => {
           const online = i.serverStatus === 'online' && i.tunnelStatus === 'online';
-          return `<option value="${esc(i.id)}" ${i.id === state.selectedId ? 'selected' : ''}>${online ? '● ' : '○ '}${esc(i.name)} (:${i.port})</option>`;
+          return `<option value="${esc(i.id)}" ${i.id === state.selectedId ? 'selected' : ''}>${online ? '● ' : '○ '}${esc(i.name)} (:${esc(Number(i.port) || 0)})</option>`;
         }).join('');
       }
 
@@ -951,28 +977,28 @@
       `).join('');
 
       wrap.querySelectorAll('.act-appr-yes').forEach((b) => {
-        b.onclick = async () => {
+        b.onclick = () => runActionButton(b, async () => {
           await api(`/api/instances/${encodeURIComponent(b.dataset.inst)}/approvals/${encodeURIComponent(b.dataset.aid)}`, {
             method: 'POST', body: JSON.stringify({ approved: true })
           });
           showToast('Approved');
-        };
+        });
       });
       wrap.querySelectorAll('.act-appr-always').forEach((b) => {
-        b.onclick = async () => {
+        b.onclick = () => runActionButton(b, async () => {
           await api(`/api/instances/${encodeURIComponent(b.dataset.inst)}/approvals/${encodeURIComponent(b.dataset.aid)}`, {
             method: 'POST', body: JSON.stringify({ approved: true, alwaysAllowPrefix: b.dataset.prefix })
           });
           showToast(`Always allowed: ${b.dataset.prefix}`);
-        };
+        });
       });
       wrap.querySelectorAll('.act-appr-no').forEach((b) => {
-        b.onclick = async () => {
+        b.onclick = () => runActionButton(b, async () => {
           await api(`/api/instances/${encodeURIComponent(b.dataset.inst)}/approvals/${encodeURIComponent(b.dataset.aid)}`, {
             method: 'POST', body: JSON.stringify({ approved: false })
           });
           showToast('Denied');
-        };
+        });
       });
     }
 
@@ -1034,7 +1060,7 @@
           <div class="card-head">
             <div>
               <div class="card-title">${esc(inst.name)}</div>
-              <div class="muted mono">Port :${inst.port} · ${isTs ? 'Tailscale Funnel' : 'Cloudflare Tunnel'}</div>
+              <div class="muted mono">Port :${esc(Number(inst.port) || 0)} · ${isTs ? 'Tailscale Funnel' : 'Cloudflare Tunnel'}</div>
             </div>
             <span class="status-pill ${pillClass}"><span class="dot"></span><span>${esc(statusText)}</span></span>
           </div>
@@ -1080,7 +1106,7 @@
 
           <div>
             <span class="field-label">Auth Token</span>
-            <div class="code-box mono" style="margin-bottom:8px;">${esc(state.showToken ? inst.authToken : '•••••••••••••••••��••••••')}</div>
+            <div class="code-box mono" style="margin-bottom:8px;">${esc(state.showToken ? inst.authToken : '•'.repeat(24))}</div>
             <div class="btn-row-3">
               <button id="mBtnToggleTok" class="btn btn-secondary btn-sm">${state.showToken ? 'Hide' : 'Reveal'}</button>
               <button id="mBtnCopyTok" class="btn btn-secondary btn-sm">Copy</button>
@@ -1100,18 +1126,14 @@
         ${buildPowerCardHtml()}
       `;
 
-      $('mBtnRun').onclick = async () => {
-        try {
-          await api(`/api/instances/${encodeURIComponent(inst.id)}/${isRunning ? 'stop' : 'start'}`, { method: 'POST', body: '{}' });
-          showToast(isRunning ? 'Stopping instance…' : 'Starting instance…');
-        } catch (err) { showToast(err.message); }
-      };
-      $('mBtnResync').onclick = async () => {
-        try {
-          await api(`/api/instances/${encodeURIComponent(inst.id)}/restart-tunnel`, { method: 'POST', body: '{}' });
-          showToast(isTs ? 'Re-syncing Tailscale…' : 'Refreshing Cloudflare tunnel…');
-        } catch (err) { showToast(err.message); }
-      };
+      $('mBtnRun').onclick = () => runActionButton($('mBtnRun'), async () => {
+        await api(`/api/instances/${encodeURIComponent(inst.id)}/${isRunning ? 'stop' : 'start'}`, { method: 'POST', body: '{}' });
+        showToast(isRunning ? 'Stopping instance…' : 'Starting instance…');
+      });
+      $('mBtnResync').onclick = () => runActionButton($('mBtnResync'), async () => {
+        await api(`/api/instances/${encodeURIComponent(inst.id)}/restart-tunnel`, { method: 'POST', body: '{}' });
+        showToast(isTs ? 'Re-syncing Tailscale…' : 'Refreshing Cloudflare tunnel…');
+      });
       $('mBtnCopyUrl').onclick = async () => {
         const ok = await copyText(inst.mcpUrl);
         showToast(ok ? 'MCP URL copied' : 'Copy failed — reveal & copy manually');
@@ -1165,7 +1187,7 @@
       const folders = Array.isArray(inst.folders) && inst.folders.length ? inst.folders : [inst.projectDir].filter(Boolean);
       const allConvs = Array.isArray(inst.conversations) ? inst.conversations : [];
 
-      if (state.chatFolderFilter !== 'all' && !folders.some((f) => f.toLowerCase() === state.chatFolderFilter.toLowerCase())) {
+      if (state.chatFolderFilter !== 'all' && !folders.some((f) => normalizePathKey(f) === normalizePathKey(state.chatFolderFilter))) {
         state.chatFolderFilter = 'all';
       }
 
@@ -1173,8 +1195,8 @@
       const filteredConvs = allConvs
         .filter((c) => {
           if (state.chatFolderFilter === 'all') return true;
-          const cf = String(c.folder || inst.projectDir || '').toLowerCase();
-          return cf === 'all' || cf === state.chatFolderFilter.toLowerCase();
+          const cf = normalizePathKey(c.folder || inst.projectDir || '');
+          return cf === 'all' || cf === normalizePathKey(state.chatFolderFilter);
         })
         .sort((a, b) => {
           const aPin = pinnedSet.has(a.id) ? 1 : 0;
@@ -1194,10 +1216,10 @@
             <option value="all" ${state.chatFolderFilter === 'all' ? 'selected' : ''}>All Folders (${allConvs.length})</option>
             ${folders.map((f) => {
               const count = allConvs.filter((c) => {
-                const cf = String(c.folder || inst.projectDir || '').toLowerCase();
-                return cf === 'all' || cf === f.toLowerCase();
+                const cf = normalizePathKey(c.folder || inst.projectDir || '');
+                return cf === 'all' || cf === normalizePathKey(f);
               }).length;
-              const sel = state.chatFolderFilter !== 'all' && state.chatFolderFilter.toLowerCase() === f.toLowerCase();
+              const sel = state.chatFolderFilter !== 'all' && normalizePathKey(state.chatFolderFilter) === normalizePathKey(f);
               return `<option value="${esc(f)}" ${sel ? 'selected' : ''}>${esc(folderLabel(f))} (${count})</option>`;
             }).join('')}
           </select>
@@ -1250,13 +1272,13 @@
       }
 
       sec.querySelectorAll('.act-conv-pin').forEach((b) => {
-        b.onclick = async () => {
+        b.onclick = () => runActionButton(b, async () => {
           const nextPin = b.dataset.pinned !== '1';
           await api(`/api/instances/${encodeURIComponent(inst.id)}/conversations/${encodeURIComponent(b.dataset.id)}/pin`, {
             method: 'POST', body: JSON.stringify({ pinned: nextPin })
           });
           showToast(nextPin ? 'Pinned conversation' : 'Unpinned conversation');
-        };
+        });
       });
       sec.querySelectorAll('.act-conv-copy').forEach((b) => {
         b.onclick = async () => {
@@ -1273,6 +1295,7 @@
     async function openConvDetail(inst, convId) {
       const conv = (inst.conversations || []).find((c) => c.id === convId);
       if (!conv) return;
+      const reqId = ++state.convDetailReqSeq;
       $('sheetTitle').textContent = conv.title || conv.id;
       $('sheetSub').textContent = `${conv.id} · ${folderLabel(conv.folder || inst.projectDir)}`;
       $('sheetBody').innerHTML = '<div class="muted">Loading living memory…</div>';
@@ -1280,6 +1303,7 @@
 
       try {
         const data = await api(`/api/instances/${encodeURIComponent(inst.id)}/conversations/${encodeURIComponent(convId)}/context`);
+        if (reqId !== state.convDetailReqSeq || !state.authenticated) return;
         const live = data.conversation || conv;
         const steps = Array.isArray(live.steps) ? live.steps : [];
         const activeSteps = steps.filter((s) => !s.reverted);
@@ -1313,25 +1337,27 @@
           ${steps.length ? `
             <div>
               <span class="field-label">File Changes (${activeSteps.length}/${steps.length})</span>
-              <div class="code-box mono">${steps.slice(-20).reverse().map((s) => `#${s.index} [${esc(s.op)}] ${esc(s.path || s.relPath)}${s.reverted ? ' (reverted)' : ''}`).join('<br>')}</div>
+              <div class="code-box mono">${steps.slice(-20).reverse().map((s) => `#${esc(Number(s.index) || 0)} [${esc(s.op)}] ${esc(s.path || s.relPath)}${s.reverted ? ' (reverted)' : ''}`).join('<br>')}</div>
             </div>
           ` : ''}
         `;
 
-        $('sBtnResetCtx').onclick = async () => {
+        $('sBtnResetCtx').onclick = () => runActionButton($('sBtnResetCtx'), async () => {
           await api(`/api/instances/${encodeURIComponent(inst.id)}/conversations/${encodeURIComponent(convId)}/reset-context`, { method: 'POST', body: '{}' });
           showToast('Context counter reset to 0');
-        };
+        });
         $('sBtnRollback').onclick = () => {
           openConfirm('Rollback Conversation?', `Revert all ${activeSteps.length} file edit(s) in "${live.title || live.id}"?`, async () => {
             const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/conversations/${encodeURIComponent(convId)}/rollback`, {
               method: 'POST', body: JSON.stringify({ toStepIndex: 0 })
             });
             showToast(res.ok ? `Rolled back ${res.revertedCount} step(s)` : (res.error || 'Rollback failed'));
+            state.convDetailReqSeq += 1;
             $('convSheet').classList.add('hidden');
           });
         };
       } catch (err) {
+        if (reqId !== state.convDetailReqSeq || !state.authenticated) return;
         $('sheetBody').innerHTML = `<div class="login-error">${esc(err.message)}</div>`;
       }
     }
@@ -1428,49 +1454,45 @@
       }
 
       if ($('mBtnClearExitedCmds')) {
-        $('mBtnClearExitedCmds').onclick = async () => {
-          try {
-            const payload = state.cmdFolderFilter !== 'all' ? { folder: state.cmdFolderFilter } : {};
-            const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/clear-exited`, { method: 'POST', body: JSON.stringify(payload) });
-            const n = Number(res && res.removed) || 0;
-            if (res && res.instance) {
-              const idx = state.instances.findIndex((i) => i.id === res.instance.id);
-              if (idx !== -1) state.instances[idx] = res.instance;
-            } else if (n > 0) {
-              inst.commands = (inst.commands || []).filter((c) => {
-                if (c.status === 'running') return true;
-                if (state.cmdFolderFilter === 'all') return false;
-                return normalizePathKey(resolveCommandOwnerFolder(inst, c)) !== normalizePathKey(state.cmdFolderFilter);
-              });
-            }
-            renderAll();
-            showToast(n > 0 ? `Cleared ${n} exited command${n === 1 ? '' : 's'}` : 'No exited commands to clear');
-          } catch (err) { showToast(err.message || 'Failed to clear commands'); }
-        };
+        $('mBtnClearExitedCmds').onclick = () => runActionButton($('mBtnClearExitedCmds'), async () => {
+          const payload = state.cmdFolderFilter !== 'all' ? { folder: state.cmdFolderFilter } : {};
+          const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/clear-exited`, { method: 'POST', body: JSON.stringify(payload) });
+          const n = Number(res && res.removed) || 0;
+          if (res && res.instance) {
+            const idx = state.instances.findIndex((i) => i.id === res.instance.id);
+            if (idx !== -1) state.instances[idx] = res.instance;
+          } else if (n > 0) {
+            inst.commands = (inst.commands || []).filter((c) => {
+              if (c.status === 'running') return true;
+              if (state.cmdFolderFilter === 'all') return false;
+              return normalizePathKey(resolveCommandOwnerFolder(inst, c)) !== normalizePathKey(state.cmdFolderFilter);
+            });
+          }
+          renderAll();
+          showToast(n > 0 ? `Cleared ${n} exited command${n === 1 ? '' : 's'}` : 'No exited commands to clear');
+        });
       }
 
       if ($('mBtnClearAllExitedCmds')) {
-        $('mBtnClearAllExitedCmds').onclick = async () => {
-          try {
-            const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/clear-exited`, { method: 'POST', body: '{}' });
-            const n = Number(res && res.removed) || 0;
-            if (res && res.instance) {
-              const idx = state.instances.findIndex((i) => i.id === res.instance.id);
-              if (idx !== -1) state.instances[idx] = res.instance;
-            } else if (n > 0) {
-              inst.commands = (inst.commands || []).filter((c) => c.status === 'running');
-            }
-            renderAll();
-            showToast(n > 0 ? `Cleared ${n} exited command${n === 1 ? '' : 's'} across instance` : 'No exited commands to clear');
-          } catch (err) { showToast(err.message || 'Failed to clear commands'); }
-        };
+        $('mBtnClearAllExitedCmds').onclick = () => runActionButton($('mBtnClearAllExitedCmds'), async () => {
+          const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/clear-exited`, { method: 'POST', body: '{}' });
+          const n = Number(res && res.removed) || 0;
+          if (res && res.instance) {
+            const idx = state.instances.findIndex((i) => i.id === res.instance.id);
+            if (idx !== -1) state.instances[idx] = res.instance;
+          } else if (n > 0) {
+            inst.commands = (inst.commands || []).filter((c) => c.status === 'running');
+          }
+          renderAll();
+          showToast(n > 0 ? `Cleared ${n} exited command${n === 1 ? '' : 's'} across instance` : 'No exited commands to clear');
+        });
       }
 
       sec.querySelectorAll('.act-stop-cmd').forEach((b) => {
-        b.onclick = async () => {
+        b.onclick = () => runActionButton(b, async () => {
           await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/${encodeURIComponent(b.dataset.id)}/stop`, { method: 'POST', body: '{}' });
           showToast('Stop signal sent');
-        };
+        });
       });
       sec.querySelectorAll('.act-load-cmd').forEach((b) => {
         b.onclick = async () => {
@@ -1512,7 +1534,7 @@
         </div>
         <div class="log-list">
           ${logs.length ? logs.slice(-80).reverse().map((l) => `
-            <div class="log-row ${esc(l.level || '')}">
+            <div class="log-row ${sanitizeLogLevel(l.level)}">
               <div class="muted mono" style="font-size:10.5px;">[${esc(fmtTime(l.ts))}] ${esc(String(l.source || 'sys').toUpperCase())}</div>
               <div class="mono" style="margin-top:2px;">${esc(l.message || '')}</div>
             </div>
@@ -1523,19 +1545,17 @@
         b.onclick = () => { state.logFilter = b.dataset.f; renderLogs(inst); };
       });
       if ($('mBtnClearLogs')) {
-        $('mBtnClearLogs').onclick = async () => {
-          try {
-            const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/logs/clear`, { method: 'POST', body: '{}' });
-            if (res && res.instance) {
-              const idx = state.instances.findIndex((i) => i.id === res.instance.id);
-              if (idx !== -1) state.instances[idx] = res.instance;
-            } else {
-              inst.logs = [];
-            }
-            renderAll();
-            showToast('Logs cleared');
-          } catch (err) { showToast(err.message || 'Failed to clear logs'); }
-        };
+        $('mBtnClearLogs').onclick = () => runActionButton($('mBtnClearLogs'), async () => {
+          const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/logs/clear`, { method: 'POST', body: '{}' });
+          if (res && res.instance) {
+            const idx = state.instances.findIndex((i) => i.id === res.instance.id);
+            if (idx !== -1) state.instances[idx] = res.instance;
+          } else {
+            inst.logs = [];
+          }
+          renderAll();
+          showToast('Logs cleared');
+        });
       }
     }
 
@@ -1546,7 +1566,9 @@
       es.addEventListener('connected', () => $('sseDot').classList.remove('offline'));
       es.addEventListener('instance-updated', (e) => {
         try {
+          if (!state.authenticated) return;
           const updated = JSON.parse(e.data);
+          if (!updated || typeof updated.id !== 'string' || !updated.id) return;
           const idx = state.instances.findIndex((i) => i.id === updated.id);
           if (idx === -1) state.instances.push(updated);
           else state.instances[idx] = updated;
@@ -1555,8 +1577,11 @@
       });
       es.addEventListener('instance-cmd-output', (e) => {
         try {
-          const { instanceId, cmdId, chunk } = JSON.parse(e.data);
-          if (!chunk) return;
+          if (!state.authenticated) return;
+          const payload = JSON.parse(e.data);
+          if (!payload || typeof payload !== 'object') return;
+          const { instanceId, cmdId, chunk } = payload;
+          if (!chunk || typeof instanceId !== 'string' || typeof cmdId !== 'string') return;
           const inst = state.instances.find((i) => i.id === instanceId);
           const cmd = inst && Array.isArray(inst.commands) ? inst.commands.find((c) => c.id === cmdId) : null;
           if (cmd) {
@@ -1574,7 +1599,11 @@
       });
       es.addEventListener('instance-log', (e) => {
         try {
-          const { instanceId, entry } = JSON.parse(e.data);
+          if (!state.authenticated) return;
+          const payload = JSON.parse(e.data);
+          if (!payload || typeof payload !== 'object') return;
+          const { instanceId, entry } = payload;
+          if (typeof instanceId !== 'string' || !entry || typeof entry !== 'object') return;
           const inst = state.instances.find((i) => i.id === instanceId);
           if (!inst) return;
           inst.logs = Array.isArray(inst.logs) ? inst.logs : [];
@@ -1588,7 +1617,8 @@
                 const empty = list.querySelector('.empty-box');
                 if (empty) empty.remove();
                 const row = document.createElement('div');
-                row.className = `log-row ${entry.level || ''}`;
+                const lvl = sanitizeLogLevel(entry.level);
+                row.className = lvl ? `log-row ${lvl}` : 'log-row';
                 row.innerHTML = `<div class="muted mono" style="font-size:10.5px;">[${esc(fmtTime(entry.ts))}] ${esc(String(entry.source || 'sys').toUpperCase())}</div><div class="mono" style="margin-top:2px;">${esc(entry.message || '')}</div>`;
                 list.prepend(row);
                 while (list.childElementCount > 80) list.lastElementChild.remove();
@@ -1601,18 +1631,65 @@
       });
       es.addEventListener('instance-deleted', (e) => {
         try {
-          const { id } = JSON.parse(e.data);
-          state.instances = state.instances.filter((i) => i.id !== id);
+          if (!state.authenticated) return;
+          const payload = JSON.parse(e.data);
+          if (!payload || typeof payload.id !== 'string') return;
+          state.instances = state.instances.filter((i) => i.id !== payload.id);
           renderAll();
         } catch (err) {}
       });
       es.addEventListener('auth-revoked', () => handleLoggedOut('Signed out from host PC.'));
-      es.onerror = () => $('sseDot').classList.add('offline');
+      es.onerror = async () => {
+        $('sseDot').classList.add('offline');
+        if (!state.authenticated) {
+          try { es.close(); } catch (e) {}
+          return;
+        }
+        const now = Date.now();
+        if (now - state.lastSseAuthCheckAt < 10000) return;
+        state.lastSseAuthCheckAt = now;
+        try {
+          const st = await api('/api/auth/status');
+          if (!st.authenticated) {
+            handleLoggedOut('Session expired. Please sign in again.');
+          }
+        } catch (err) {}
+      };
     }
 
     function handleLoggedOut(msg = '') {
       state.authenticated = false;
+      state.instances = [];
+      state.selectedId = null;
+      state.chatFolderFilter = 'all';
+      state.cmdFolderFilter = 'all';
+      state.logFilter = 'all';
+      state.showToken = false;
+      state.session = null;
+      state.pendingConfirm = null;
+      state.convDetailReqSeq += 1;
+      if (renderRaf !== null) {
+        window.cancelAnimationFrame(renderRaf);
+        renderRaf = null;
+      }
       if (state.sse) { try { state.sse.close(); } catch (e) {} state.sse = null; }
+      $('convSheet').classList.add('hidden');
+      $('confirmSheet').classList.add('hidden');
+      $('sheetTitle').textContent = 'Conversation';
+      $('sheetSub').textContent = '';
+      $('sheetBody').innerHTML = '';
+      $('confirmMsg').textContent = '';
+      $('approvalsWrap').classList.add('hidden');
+      $('approvalsWrap').innerHTML = '';
+      $('instanceSelect').innerHTML = '';
+      $('tab-overview').innerHTML = '';
+      $('tab-chats').innerHTML = '';
+      $('tab-commands').innerHTML = '';
+      $('tab-logs').innerHTML = '';
+      $('navBadgeChats').textContent = '0';
+      $('navBadgeCmds').textContent = '0';
+      $('navBadgeLogs').textContent = '0';
+      document.title = `${state.settings.brandTitle || 'Latch'} — Mobile Control`;
       $('appView').classList.add('hidden');
       $('loginView').classList.remove('hidden');
       $('loginPassword').value = '';

@@ -7,14 +7,15 @@ use gpui_kit::{
     InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Size,
     StatefulInteractiveElement, Styled, Window,
 };
+use latch_core::DEFAULT_NOTIFIER_PORT;
 use latch_protocol::AppSettings;
 use serde_json::{json, Value};
 
 use crate::assets::LatchAssets;
 use crate::bridge::CoreBridge;
 use crate::modals::ui::{
-    ag_group, form_checkbox_row, form_hint, form_label, modal_card_frame_viewport,
-    modal_footer_bar, modal_header_bar, modal_select_dropdown,
+    ag_group, form_hint, form_label, modal_card_frame_viewport, modal_footer_bar,
+    modal_header_bar, modal_select_dropdown,
 };
 use crate::modals::ModalHost;
 use crate::state::{ActiveModal, AppStore, ToastKind};
@@ -350,7 +351,7 @@ pub fn render_settings_modal(
         "context" => render_tab_context(sf, host, p).into_any_element(),
         "general" => render_tab_general(sf, host, store, open_dd, p).into_any_element(),
         "lan" => render_tab_lan(sf, host, store, p).into_any_element(),
-        "browser" => render_tab_browser(sf, host, store, open_dd, p).into_any_element(),
+        "browser" => render_tab_browser(sf, host, store, open_dd, p, cx).into_any_element(),
         _ => render_tab_branding(sf, host, store, open_dd, p, cx).into_any_element(),
     };
 
@@ -730,7 +731,7 @@ fn render_tab_branding(
                     "Switch between Night Mode, Day Mode, or System",
                     true,
                     p,
-                    div().w(px(250.0)).child(modal_select_dropdown(
+                    div().w(px(260.0)).child(modal_select_dropdown(
                         "btn-set-theme",
                         "pop-set-theme",
                         theme_label,
@@ -857,44 +858,62 @@ fn render_tab_instructions(
         .flex_col()
         .gap(px(14.0))
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(form_label(
-                    "App-Level System Instructions (Applies to ALL Instances & Folders)",
-                    p,
-                ))
+            ag_group(p)
+                .child(settings_card_header("GLOBAL SYSTEM INSTRUCTIONS", None, p))
                 .child(
                     div()
                         .w_full()
-                        .h(px(230.0))
-                        .rounded(px(8.0))
-                        .bg(p.input_bg)
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .overflow_hidden()
+                        .p(px(14.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
                         .child(
-                            Textarea::new(&sf.app_instr_input)
-                                .appearance(false)
-                                .bordered(false)
-                                .size_full()
-                                .p(px(10.0))
-                                .text_size(gpui_kit::Rems(12.0 / 16.0))
-                                .text_color(p.text),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(gpui_kit::Rems(12.5 / 16.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .child("App-Level Instructions"),
+                                )
+                                .child(form_hint(
+                                    "Applies to all instances and folders alongside per-instance instructions and project AGENTS.md files.",
+                                    p,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(220.0))
+                                .rounded(px(8.0))
+                                .bg(p.input_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .overflow_hidden()
+                                .child(
+                                    Textarea::new(&sf.app_instr_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .size_full()
+                                        .p(px(10.0))
+                                        .text_size(gpui_kit::Rems(12.0 / 16.0))
+                                        .text_color(p.text),
+                                ),
                         ),
-                )
-                .child(form_hint(
-                    "Injected automatically into every instance's MCP instructions, alongside any per-instance folder instructions and project AGENTS.md files.",
-                    p,
-                )),
+                ),
         )
         .child(
-            ag_group(p).child(
-                div().px(px(14.0)).py(px(12.0)).child(form_checkbox_row(
+            ag_group(p)
+                .child(settings_card_header("CLIENT PERMISSIONS", None, p))
+                .child(settings_toggle_row(
                     "chk-relaxed-tool-hints",
-                    "Relaxed MCP Client Permission Hints — Marks trash-recoverable deletes and local shell tools with softer MCP hints so web AI clients show fewer redundant permission cards (Latch's own safety policy still blocks harmful commands).",
+                    "Relaxed MCP Client Permission Hints",
+                    "Marks trash-recoverable deletes and local shell tools with softer MCP hints so web AI clients show fewer redundant permission cards. Latch's own safety policy still blocks harmful commands.",
                     relaxed,
+                    false,
                     p,
                     move |_, _, cx| {
                         h_rel.update(cx, |m, cx| {
@@ -904,7 +923,6 @@ fn render_tab_instructions(
                         });
                     },
                 )),
-            ),
         )
 }
 
@@ -927,21 +945,22 @@ fn render_tab_context(
         .flex_col()
         .gap(px(14.0))
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(form_label(
-                    "Context Token Budget per Chat (0 = disable notices)",
+            ag_group(p)
+                .child(settings_card_header("CONTEXT BUDGET & THRESHOLDS", None, p))
+                .child(settings_row(
+                    "Context Token Budget",
+                    "Per-chat token limit before meter notices appear (0 = disabled)",
+                    true,
                     p,
-                ))
-                .child(
                     div()
-                        .w_full()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
-                        .child(div().flex_1().child(Input::new(&sf.ctx_budget_input).h(px(36.0))))
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .w(px(124.0))
+                                .child(Input::new(&sf.ctx_budget_input).h(px(36.0))),
+                        )
                         .children(presets.into_iter().map(|(lbl, val)| {
                             let h_p = host.clone();
                             action_btn(
@@ -962,63 +981,77 @@ fn render_tab_context(
                                 },
                             )
                         })),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .gap(px(12.0))
-                .child(number_field("Warning Threshold (%)", &sf.ctx_warn_input, p))
-                .child(number_field("Urgent Threshold (%)", &sf.ctx_urgent_input, p))
-                .child(number_field(
-                    "Idle Auto-Reset (min, 0=off)",
-                    &sf.ctx_idle_input,
-                    p,
-                )),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .gap(px(12.0))
-                .child(number_field(
-                    "Tokens per Image / Screenshot",
-                    &sf.ctx_img_tokens_input,
-                    p,
-                ))
-                .child(number_field(
-                    "Max Entries per Folder (list_directory, 0=unlimited)",
-                    &sf.list_dir_max_input,
-                    p,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(form_label(
-                    "Extra PC Skill Directories (one folder path per line)",
-                    p,
                 ))
                 .child(
                     div()
                         .w_full()
-                        .h(px(86.0))
-                        .rounded(px(8.0))
-                        .bg(p.input_bg)
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .overflow_hidden()
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .flex()
+                        .gap(px(12.0))
+                        .child(number_field("Warning Threshold (%)", &sf.ctx_warn_input, p))
+                        .child(number_field("Urgent Threshold (%)", &sf.ctx_urgent_input, p))
+                        .child(number_field(
+                            "Idle Auto-Reset (min, 0=off)",
+                            &sf.ctx_idle_input,
+                            p,
+                        )),
+                ),
+        )
+        .child(
+            ag_group(p)
+                .child(settings_card_header("MEDIA & DIRECTORY LIMITS", None, p))
+                .child(settings_row(
+                    "Tokens per Image / Screenshot",
+                    "Estimated token cost counted per returned image or screenshot",
+                    true,
+                    p,
+                    div()
+                        .w(px(124.0))
+                        .child(Input::new(&sf.ctx_img_tokens_input).h(px(36.0))),
+                ))
+                .child(settings_row(
+                    "Max Entries per Folder",
+                    "Cap returned items per folder in list_directory (0 = unlimited)",
+                    false,
+                    p,
+                    div()
+                        .w(px(124.0))
+                        .child(Input::new(&sf.list_dir_max_input).h(px(36.0))),
+                )),
+        )
+        .child(
+            ag_group(p)
+                .child(settings_card_header("EXTRA PC SKILL DIRECTORIES", None, p))
+                .child(
+                    div()
+                        .w_full()
+                        .p(px(14.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(form_hint(
+                            "Optional extra folders containing SKILL.md files (one folder path per line).",
+                            p,
+                        ))
                         .child(
-                            Textarea::new(&sf.extra_skills_input)
-                                .appearance(false)
-                                .bordered(false)
-                                .size_full()
-                                .p(px(8.0))
-                                .text_size(gpui_kit::Rems(12.0 / 16.0))
-                                .text_color(p.text),
+                            div()
+                                .w_full()
+                                .h(px(90.0))
+                                .rounded(px(8.0))
+                                .bg(p.input_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .overflow_hidden()
+                                .child(
+                                    Textarea::new(&sf.extra_skills_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .size_full()
+                                        .p(px(8.0))
+                                        .text_size(gpui_kit::Rems(12.0 / 16.0))
+                                        .text_color(p.text),
+                                ),
                         ),
                 ),
         )
@@ -1033,9 +1066,9 @@ fn render_tab_general(
 ) -> impl IntoElement {
     let d = &sf.draft;
     let tunnel_label = if d.default_tunnel_provider.eq_ignore_ascii_case("tailscale") {
-        "Tailscale Funnel (Permanent URL, requires Tailscale)"
+        "Tailscale Funnel (Permanent URL)"
     } else {
-        "Cloudflare Quick Tunnel (Zero setup, temporary URL)"
+        "Cloudflare Quick Tunnel (Zero setup)"
     };
     let mode_label = match d.default_approval_mode.as_str() {
         "auto" => "Auto (Ask if not undoable)",
@@ -1061,193 +1094,183 @@ fn render_tab_general(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(14.0))
         .child(
-            div()
-                .w_full()
-                .flex()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .child(form_label("Default Tunnel Provider", p))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(div().flex_1().child(modal_select_dropdown(
-                                    "btn-set-tunnel-prov",
-                                    "pop-set-tunnel-prov",
-                                    tunnel_label,
-                                    vec![
-                                        (
-                                            "cloudflare".to_string(),
-                                            "Cloudflare Quick Tunnel (Zero setup, temporary URL)"
-                                                .to_string(),
-                                        ),
-                                        (
-                                            "tailscale".to_string(),
-                                            "Tailscale Funnel (Permanent URL, requires Tailscale)"
-                                                .to_string(),
-                                        ),
-                                    ],
-                                    open_dd == Some("set-tunnel"),
-                                    false,
-                                    p,
-                                    move |_, _, cx| {
-                                        h_tun_tog.update(cx, |m, cx| {
-                                            m.open_dropdown = if m.open_dropdown.as_deref()
-                                                == Some("set-tunnel")
-                                            {
-                                                None
-                                            } else {
-                                                Some("set-tunnel".to_string())
-                                            };
-                                            cx.notify();
-                                        });
-                                    },
-                                    move |val, _, cx| {
-                                        h_tun_pick.update(cx, |m, cx| {
-                                            m.settings_form.draft.default_tunnel_provider = val;
-                                            m.open_dropdown = None;
-                                            cx.notify();
-                                        });
-                                    },
-                                )))
-                                .child(action_btn(
-                                    "btn-set-ts-guide",
-                                    "Guide",
-                                    None,
-                                    BtnVariant::Secondary,
-                                    false,
-                                    false,
-                                    p,
-                                    move |_, _, cx| {
-                                        st_ts_guide.update(cx, |s, cx| {
-                                            s.open_modal(ActiveModal::TailscaleGuide, cx);
-                                        });
-                                    },
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .child(form_label("Tailscale CLI Path (Optional)", p))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(Input::new(&sf.tailscale_path_input).h(px(36.0))),
-                                )
-                                .child(action_btn(
-                                    "btn-browse-ts-path",
-                                    "Browse…",
-                                    None,
-                                    BtnVariant::Secondary,
-                                    false,
-                                    false,
-                                    p,
-                                    move |_, win, cx| {
-                                        let h = h_ts_browse.clone();
-                                        let win_handle = win.window_handle();
-                                        CoreBridge::global(cx).clone().pick_tailscale_exe_async(
-                                            cx,
-                                            move |picked, cx| {
-                                                let Some(path) = picked else {
-                                                    return;
-                                                };
-                                                let _ = win_handle.update(cx, |_, win, cx| {
-                                                    h.update(cx, |m, cx| {
-                                                        m.settings_form
-                                                            .tailscale_path_input
-                                                            .update(cx, |inp, cx| {
-                                                                inp.set_value(path, win, cx)
-                                                            });
-                                                        cx.notify();
-                                                    });
-                                                });
-                                            },
-                                        );
-                                    },
-                                ))
-                                .child(action_btn(
-                                    "btn-clear-ts-path",
-                                    "Clear",
-                                    None,
-                                    BtnVariant::Ghost,
-                                    false,
-                                    false,
-                                    p,
-                                    move |_, win, cx| {
-                                        h_ts_clear.update(cx, |m, cx| {
-                                            m.settings_form
-                                                .tailscale_path_input
-                                                .update(cx, |inp, cx| inp.set_value("", win, cx));
-                                            cx.notify();
-                                        });
-                                    },
-                                )),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(form_label("Default Approval Mode", p))
-                .child(modal_select_dropdown(
-                    "btn-set-approval-mode",
-                    "pop-set-approval-mode",
-                    mode_label,
-                    vec![
-                        (
-                            "default".to_string(),
-                            "Default (Ask deletes/risky)".to_string(),
-                        ),
-                        ("auto".to_string(), "Auto (Ask if not undoable)".to_string()),
-                        ("review".to_string(), "Review (Ask every edit)".to_string()),
-                        ("turbo".to_string(), "Turbo (Auto-approve all)".to_string()),
-                    ],
-                    open_dd == Some("set-mode"),
-                    false,
+            ag_group(p)
+                .child(settings_card_header("TUNNELS & APPROVALS", None, p))
+                .child(settings_row(
+                    "Default Tunnel Provider",
+                    "Temporary Cloudflare links or permanent Tailscale Funnel URLs",
+                    true,
                     p,
-                    move |_, _, cx| {
-                        h_mode_tog.update(cx, |m, cx| {
-                            m.open_dropdown = if m.open_dropdown.as_deref() == Some("set-mode") {
-                                None
-                            } else {
-                                Some("set-mode".to_string())
-                            };
-                            cx.notify();
-                        });
-                    },
-                    move |val, _, cx| {
-                        h_mode_pick.update(cx, |m, cx| {
-                            m.settings_form.draft.default_approval_mode = val;
-                            m.open_dropdown = None;
-                            cx.notify();
-                        });
-                    },
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().w(px(280.0)).child(modal_select_dropdown(
+                            "btn-set-tunnel-prov",
+                            "pop-set-tunnel-prov",
+                            tunnel_label,
+                            vec![
+                                (
+                                    "cloudflare".to_string(),
+                                    "Cloudflare Quick Tunnel (Zero setup, temporary URL)"
+                                        .to_string(),
+                                ),
+                                (
+                                    "tailscale".to_string(),
+                                    "Tailscale Funnel (Permanent URL, requires Tailscale)"
+                                        .to_string(),
+                                ),
+                            ],
+                            open_dd == Some("set-tunnel"),
+                            false,
+                            p,
+                            move |_, _, cx| {
+                                h_tun_tog.update(cx, |m, cx| {
+                                    m.open_dropdown = if m.open_dropdown.as_deref()
+                                        == Some("set-tunnel")
+                                    {
+                                        None
+                                    } else {
+                                        Some("set-tunnel".to_string())
+                                    };
+                                    cx.notify();
+                                });
+                            },
+                            move |val, _, cx| {
+                                h_tun_pick.update(cx, |m, cx| {
+                                    m.settings_form.draft.default_tunnel_provider = val;
+                                    m.open_dropdown = None;
+                                    cx.notify();
+                                });
+                            },
+                        )))
+                        .child(action_btn(
+                            "btn-set-ts-guide",
+                            "Guide",
+                            None,
+                            BtnVariant::Secondary,
+                            false,
+                            true,
+                            p,
+                            move |_, _, cx| {
+                                st_ts_guide.update(cx, |s, cx| {
+                                    s.open_modal(ActiveModal::TailscaleGuide, cx);
+                                });
+                            },
+                        )),
                 ))
-                .child(form_checkbox_row(
+                .child(settings_row(
+                    "Tailscale CLI Path",
+                    "Optional custom path to tailscale executable (auto-detected if blank)",
+                    true,
+                    p,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .w(px(230.0))
+                                .child(Input::new(&sf.tailscale_path_input).h(px(36.0))),
+                        )
+                        .child(action_btn(
+                            "btn-browse-ts-path",
+                            "Browse…",
+                            None,
+                            BtnVariant::Secondary,
+                            false,
+                            true,
+                            p,
+                            move |_, win, cx| {
+                                let h = h_ts_browse.clone();
+                                let win_handle = win.window_handle();
+                                CoreBridge::global(cx).clone().pick_tailscale_exe_async(
+                                    cx,
+                                    move |picked, cx| {
+                                        let Some(path) = picked else {
+                                            return;
+                                        };
+                                        let _ = win_handle.update(cx, |_, win, cx| {
+                                            h.update(cx, |m, cx| {
+                                                m.settings_form
+                                                    .tailscale_path_input
+                                                    .update(cx, |inp, cx| {
+                                                        inp.set_value(path, win, cx)
+                                                    });
+                                                cx.notify();
+                                            });
+                                        });
+                                    },
+                                );
+                            },
+                        ))
+                        .child(action_btn(
+                            "btn-clear-ts-path",
+                            "Clear",
+                            None,
+                            BtnVariant::Ghost,
+                            false,
+                            true,
+                            p,
+                            move |_, win, cx| {
+                                h_ts_clear.update(cx, |m, cx| {
+                                    m.settings_form
+                                        .tailscale_path_input
+                                        .update(cx, |inp, cx| inp.set_value("", win, cx));
+                                    cx.notify();
+                                });
+                            },
+                        )),
+                ))
+                .child(settings_row(
+                    "Default Approval Mode",
+                    "Initial safety mode assigned to newly created instances",
+                    true,
+                    p,
+                    div().w(px(280.0)).child(modal_select_dropdown(
+                        "btn-set-approval-mode",
+                        "pop-set-approval-mode",
+                        mode_label,
+                        vec![
+                            (
+                                "default".to_string(),
+                                "Default (Ask deletes/risky)".to_string(),
+                            ),
+                            ("auto".to_string(), "Auto (Ask if not undoable)".to_string()),
+                            ("review".to_string(), "Review (Ask every edit)".to_string()),
+                            ("turbo".to_string(), "Turbo (Auto-approve all)".to_string()),
+                        ],
+                        open_dd == Some("set-mode"),
+                        false,
+                        p,
+                        move |_, _, cx| {
+                            h_mode_tog.update(cx, |m, cx| {
+                                m.open_dropdown = if m.open_dropdown.as_deref() == Some("set-mode")
+                                {
+                                    None
+                                } else {
+                                    Some("set-mode".to_string())
+                                };
+                                cx.notify();
+                            });
+                        },
+                        move |val, _, cx| {
+                            h_mode_pick.update(cx, |m, cx| {
+                                m.settings_form.draft.default_approval_mode = val;
+                                m.open_dropdown = None;
+                                cx.notify();
+                            });
+                        },
+                    )),
+                ))
+                .child(settings_toggle_row(
                     "chk-apply-mode-existing",
-                    "Apply this approval mode to all existing instances",
+                    "Apply Mode to Existing Instances",
+                    "Update approval mode across all existing instances when clicking Save Settings",
                     sf.apply_mode_existing,
+                    false,
                     p,
                     move |_, _, cx| {
                         h_apply_mode.update(cx, |m, cx| {
@@ -1259,98 +1282,109 @@ fn render_tab_general(
                 )),
         )
         .child(
-            div()
-                .w_full()
-                .flex()
-                .gap(px(12.0))
-                .child(number_field("Starting Local Port", &sf.base_port_input, p))
-                .child(number_field(
-                    "Tunnel Health (sec, 0=off)",
-                    &sf.health_interval_input,
-                    p,
-                ))
-                .child(number_field(
-                    "Auto-Checkpoint (sec, 0=off)",
-                    &sf.auto_cp_input,
-                    p,
-                ))
-                .child(number_field(
-                    "Max Log Lines",
-                    &sf.max_logs_input,
-                    p,
-                )),
+            ag_group(p)
+                .child(settings_card_header("PORTS, HEALTH & LOGGING", None, p))
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .gap(px(12.0))
+                                .child(number_field("Starting Local Port", &sf.base_port_input, p))
+                                .child(number_field(
+                                    "Tunnel Health Check (sec, 0=off)",
+                                    &sf.health_interval_input,
+                                    p,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .gap(px(12.0))
+                                .child(number_field(
+                                    "Auto-Checkpoint Interval (sec, 0=off)",
+                                    &sf.auto_cp_input,
+                                    p,
+                                ))
+                                .child(number_field(
+                                    "Max Log Lines per Instance",
+                                    &sf.max_logs_input,
+                                    p,
+                                )),
+                        ),
+                ),
         )
         .child(
-            div()
-                .w_full()
-                .flex()
-                .gap(px(16.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(form_checkbox_row(
-                            "chk-auto-resume",
-                            "Automatically resume active instances on app launch",
-                            d.auto_resume_on_boot,
-                            p,
-                            move |_, _, cx| {
-                                h_c1.update(cx, |m, cx| {
-                                    m.settings_form.draft.auto_resume_on_boot =
-                                        !m.settings_form.draft.auto_resume_on_boot;
-                                    cx.notify();
-                                });
-                            },
-                        ))
-                        .child(form_checkbox_row(
-                            "chk-notify-regen",
-                            "Show popup when Cloudflare link regenerates on startup",
-                            d.notify_link_regen,
-                            p,
-                            move |_, _, cx| {
-                                h_c2.update(cx, |m, cx| {
-                                    m.settings_form.draft.notify_link_regen =
-                                        !m.settings_form.draft.notify_link_regen;
-                                    cx.notify();
-                                });
-                            },
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(form_checkbox_row(
-                            "chk-weekly-rotation",
-                            "Weekly popup reminder to rotate auth tokens & Tailscale hostname",
-                            d.weekly_rotation_reminder,
-                            p,
-                            move |_, _, cx| {
-                                h_c3.update(cx, |m, cx| {
-                                    m.settings_form.draft.weekly_rotation_reminder =
-                                        !m.settings_form.draft.weekly_rotation_reminder;
-                                    cx.notify();
-                                });
-                            },
-                        ))
-                        .child(form_checkbox_row(
-                            "chk-minimize-tray",
-                            "Minimize to System Tray when closing window",
-                            d.minimize_to_tray,
-                            p,
-                            move |_, _, cx| {
-                                h_c4.update(cx, |m, cx| {
-                                    m.settings_form.draft.minimize_to_tray =
-                                        !m.settings_form.draft.minimize_to_tray;
-                                    cx.notify();
-                                });
-                            },
-                        )),
-                ),
+            ag_group(p)
+                .child(settings_card_header("STARTUP & TRAY BEHAVIOR", None, p))
+                .child(settings_toggle_row(
+                    "chk-auto-resume",
+                    "Auto-Resume on Launch",
+                    "Automatically restart active instances when Latch opens",
+                    d.auto_resume_on_boot,
+                    true,
+                    p,
+                    move |_, _, cx| {
+                        h_c1.update(cx, |m, cx| {
+                            m.settings_form.draft.auto_resume_on_boot =
+                                !m.settings_form.draft.auto_resume_on_boot;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(settings_toggle_row(
+                    "chk-notify-regen",
+                    "Cloudflare Link Change Popup",
+                    "Show a popup notice when a temporary Cloudflare URL regenerates on startup",
+                    d.notify_link_regen,
+                    true,
+                    p,
+                    move |_, _, cx| {
+                        h_c2.update(cx, |m, cx| {
+                            m.settings_form.draft.notify_link_regen =
+                                !m.settings_form.draft.notify_link_regen;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(settings_toggle_row(
+                    "chk-weekly-rotation",
+                    "Weekly Security Check-In",
+                    "Remind weekly to rotate auth tokens and Tailscale hostname prefix",
+                    d.weekly_rotation_reminder,
+                    true,
+                    p,
+                    move |_, _, cx| {
+                        h_c3.update(cx, |m, cx| {
+                            m.settings_form.draft.weekly_rotation_reminder =
+                                !m.settings_form.draft.weekly_rotation_reminder;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(settings_toggle_row(
+                    "chk-minimize-tray",
+                    "Minimize to System Tray",
+                    "Unload window to the system tray on close to keep MCP servers running with minimal RAM",
+                    d.minimize_to_tray,
+                    false,
+                    p,
+                    move |_, _, cx| {
+                        h_c4.update(cx, |m, cx| {
+                            m.settings_form.draft.minimize_to_tray =
+                                !m.settings_form.draft.minimize_to_tray;
+                            cx.notify();
+                        });
+                    },
+                )),
         )
 }
 
@@ -1396,355 +1430,335 @@ fn render_tab_lan(
         .gap(px(14.0))
         .child(
             ag_group(p)
-                .child(
-                    div()
-                        .px(px(14.0))
-                        .py(px(11.0))
-                        .border_b_1()
-                        .border_color(p.border)
-                        .child(form_checkbox_row(
-                            "chk-lan-enabled",
-                            "Enable LAN Mobile Control — Serve a password-protected, mobile-friendly dashboard on your home Wi-Fi or private Tailscale IP.",
-                            d.lan_control_enabled,
-                            p,
-                            move |_, _, cx| {
-                                h_en.update(cx, |m, cx| {
-                                    m.settings_form.draft.lan_control_enabled =
-                                        !m.settings_form.draft.lan_control_enabled;
-                                    cx.notify();
-                                });
-                            },
-                        )),
-                )
+                .child(settings_card_header("LAN MOBILE SERVER", None, p))
+                .child(settings_toggle_row(
+                    "chk-lan-enabled",
+                    "Enable LAN Mobile Control",
+                    "Serve a password-protected, mobile-friendly dashboard on your home Wi-Fi or private Tailscale IP.",
+                    d.lan_control_enabled,
+                    true,
+                    p,
+                    move |_, _, cx| {
+                        h_en.update(cx, |m, cx| {
+                            m.settings_form.draft.lan_control_enabled =
+                                !m.settings_form.draft.lan_control_enabled;
+                            cx.notify();
+                        });
+                    },
+                ))
                 .child(settings_row(
                     "LAN Control Port",
                     "Dedicated local port (never exposed via Cloudflare/Tailscale Funnel)",
                     false,
                     p,
                     div()
-                        .w(px(120.0))
+                        .w(px(124.0))
                         .child(Input::new(&sf.lan_port_input).h(px(36.0))),
                 )),
         )
         // Access Password card
         .child(
             ag_group(p)
-                .p(px(14.0))
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(gpui_kit::Rems(12.5 / 16.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text)
-                                        .child("Access Password"),
-                                )
-                                .child(form_hint(
-                                    "Required before enabling LAN Control. Stored as a salted scrypt hash.",
-                                    p,
-                                )),
-                        )
-                        .child(status_pill(
+                .child(settings_card_header(
+                    "ACCESS PASSWORD",
+                    Some(
+                        status_pill(
                             if has_pwd { "Configured" } else { "Not Set" },
                             has_pwd,
                             p,
-                        )),
-                )
+                        )
+                        .into_any_element(),
+                    ),
+                    p,
+                ))
                 .child(
                     div()
                         .w_full()
+                        .p(px(14.0))
                         .flex()
-                        .gap(px(12.0))
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(form_hint(
+                            "Required before enabling LAN Control. Stored locally as a salted scrypt hash.",
+                            p,
+                        ))
                         .child(
                             div()
-                                .flex_1()
+                                .w_full()
                                 .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .child(form_label("New Password (min 4 chars)", p))
-                                .child(Input::new(&sf.lan_pwd_input).h(px(36.0)).mask_toggle()),
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(form_label("New Password (min 4 chars)", p))
+                                        .child(Input::new(&sf.lan_pwd_input).h(px(36.0)).mask_toggle()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(form_label("Confirm Password", p))
+                                        .child(
+                                            Input::new(&sf.lan_pwd_confirm_input)
+                                                .h(px(36.0))
+                                                .mask_toggle(),
+                                        ),
+                                ),
                         )
                         .child(
                             div()
-                                .flex_1()
                                 .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .child(form_label("Confirm Password", p))
-                                .child(
-                                    Input::new(&sf.lan_pwd_confirm_input)
-                                        .h(px(36.0))
-                                        .mask_toggle(),
-                                ),
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(form_hint(
+                                    "Rate limited: 5 wrong attempts lock out an IP for 10 minutes.",
+                                    p,
+                                ))
+                                .child(action_btn(
+                                    "btn-save-lan-pwd",
+                                    "Set / Update Password",
+                                    None,
+                                    BtnVariant::Secondary,
+                                    false,
+                                    true,
+                                    p,
+                                    move |_, win, cx| {
+                                        let (p1, p2) = {
+                                            let m = h_pwd.read(cx);
+                                            (
+                                                m.settings_form.lan_pwd_input.read(cx).value().to_string(),
+                                                m.settings_form
+                                                    .lan_pwd_confirm_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .to_string(),
+                                            )
+                                        };
+                                        if p1.len() < 4 {
+                                            st_pwd.update(cx, |s, cx| {
+                                                s.push_toast(
+                                                    "Password must be at least 4 characters",
+                                                    ToastKind::Error,
+                                                    cx,
+                                                );
+                                            });
+                                            return;
+                                        }
+                                        if p1 != p2 {
+                                            st_pwd.update(cx, |s, cx| {
+                                                s.push_toast(
+                                                    "Passwords do not match",
+                                                    ToastKind::Error,
+                                                    cx,
+                                                );
+                                            });
+                                            return;
+                                        }
+                                        let st_cb = st_pwd.clone();
+                                        let h_cb = h_pwd.clone();
+                                        let win_handle = win.window_handle();
+                                        CoreBridge::global(cx).clone().invoke(
+                                            "latch:set-lan-password",
+                                            vec![Value::String(p1)],
+                                            cx,
+                                            move |outcome, cx| {
+                                                if outcome.response.ok {
+                                                    if let Some(status_val) = outcome
+                                                        .response
+                                                        .result
+                                                        .as_ref()
+                                                        .and_then(|v| v.get("status"))
+                                                    {
+                                                        let parsed = LanStatusView::from_value(status_val);
+                                                        let _ = win_handle.update(cx, |_, win, cx| {
+                                                            h_cb.update(cx, |m, cx| {
+                                                                m.settings_form.lan_status = parsed;
+                                                                m.settings_form.lan_status.has_password =
+                                                                    true;
+                                                                m.settings_form.lan_pwd_input.update(
+                                                                    cx,
+                                                                    |i, cx| i.set_value("", win, cx),
+                                                                );
+                                                                m.settings_form
+                                                                    .lan_pwd_confirm_input
+                                                                    .update(cx, |i, cx| {
+                                                                        i.set_value("", win, cx)
+                                                                    });
+                                                                cx.notify();
+                                                            });
+                                                        });
+                                                    }
+                                                    st_cb.update(cx, |s, cx| {
+                                                        s.push_toast(
+                                                            "LAN access password updated",
+                                                            ToastKind::Success,
+                                                            cx,
+                                                        );
+                                                    });
+                                                } else {
+                                                    let err = outcome
+                                                        .response
+                                                        .error
+                                                        .unwrap_or_else(|| "Failed to set password".into());
+                                                    st_cb.update(cx, |s, cx| {
+                                                        s.push_toast(err, ToastKind::Error, cx);
+                                                    });
+                                                }
+                                            },
+                                        );
+                                    },
+                                )),
                         ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(form_hint(
-                            "Rate limited: 5 wrong attempts lock out an IP for 10 minutes.",
-                            p,
-                        ))
-                        .child(action_btn(
-                            "btn-save-lan-pwd",
-                            "Set / Update Password",
-                            None,
-                            BtnVariant::Secondary,
-                            false,
-                            true,
-                            p,
-                            move |_, win, cx| {
-                                let (p1, p2) = {
-                                    let m = h_pwd.read(cx);
-                                    (
-                                        m.settings_form.lan_pwd_input.read(cx).value().to_string(),
-                                        m.settings_form
-                                            .lan_pwd_confirm_input
-                                            .read(cx)
-                                            .value()
-                                            .to_string(),
-                                    )
-                                };
-                                if p1.len() < 4 {
-                                    st_pwd.update(cx, |s, cx| {
-                                        s.push_toast(
-                                            "Password must be at least 4 characters",
-                                            ToastKind::Error,
-                                            cx,
-                                        );
-                                    });
-                                    return;
-                                }
-                                if p1 != p2 {
-                                    st_pwd.update(cx, |s, cx| {
-                                        s.push_toast(
-                                            "Passwords do not match",
-                                            ToastKind::Error,
-                                            cx,
-                                        );
-                                    });
-                                    return;
-                                }
-                                let st_cb = st_pwd.clone();
-                                let h_cb = h_pwd.clone();
-                                let win_handle = win.window_handle();
-                                CoreBridge::global(cx).clone().invoke(
-                                    "latch:set-lan-password",
-                                    vec![Value::String(p1)],
-                                    cx,
-                                    move |outcome, cx| {
-                                        if outcome.response.ok {
+                ),
+        )
+        // Mobile Access URLs
+        .child(
+            ag_group(p)
+                .child(settings_card_header(
+                    "MOBILE ACCESS URLS & SESSIONS",
+                    Some(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(action_btn(
+                                "btn-refresh-lan",
+                                "Refresh",
+                                None,
+                                BtnVariant::Ghost,
+                                false,
+                                true,
+                                p,
+                                move |_, _, cx| {
+                                    refresh_lan_status(h_ref.clone(), cx);
+                                },
+                            ))
+                            .child(action_btn(
+                                "btn-revoke-lan",
+                                "Sign Out All Devices",
+                                None,
+                                BtnVariant::DangerOutline,
+                                false,
+                                true,
+                                p,
+                                move |_, _, cx| {
+                                    let h_cb = h_rev.clone();
+                                    let st_cb = st_rev.clone();
+                                    CoreBridge::global(cx).clone().invoke(
+                                        "latch:revoke-lan-sessions",
+                                        vec![],
+                                        cx,
+                                        move |outcome, cx| {
                                             if let Some(status_val) = outcome
                                                 .response
                                                 .result
                                                 .as_ref()
                                                 .and_then(|v| v.get("status"))
                                             {
-                                                let parsed = LanStatusView::from_value(status_val);
-                                                let _ = win_handle.update(cx, |_, win, cx| {
-                                                    h_cb.update(cx, |m, cx| {
-                                                        m.settings_form.lan_status = parsed;
-                                                        m.settings_form.lan_status.has_password =
-                                                            true;
-                                                        m.settings_form.lan_pwd_input.update(
-                                                            cx,
-                                                            |i, cx| i.set_value("", win, cx),
-                                                        );
-                                                        m.settings_form
-                                                            .lan_pwd_confirm_input
-                                                            .update(cx, |i, cx| {
-                                                                i.set_value("", win, cx)
-                                                            });
-                                                        cx.notify();
-                                                    });
+                                                let parsed =
+                                                    LanStatusView::from_value(status_val);
+                                                h_cb.update(cx, |m, cx| {
+                                                    m.settings_form.lan_status = parsed;
+                                                    cx.notify();
                                                 });
                                             }
                                             st_cb.update(cx, |s, cx| {
                                                 s.push_toast(
-                                                    "LAN access password updated",
-                                                    ToastKind::Success,
+                                                    "Signed out all mobile devices",
+                                                    ToastKind::Info,
                                                     cx,
                                                 );
                                             });
-                                        } else {
-                                            let err = outcome
-                                                .response
-                                                .error
-                                                .unwrap_or_else(|| "Failed to set password".into());
-                                            st_cb.update(cx, |s, cx| {
-                                                s.push_toast(err, ToastKind::Error, cx);
-                                            });
-                                        }
-                                    },
-                                );
-                            },
-                        )),
-                ),
-        )
-        // Mobile Access URLs
-        .child(
-            ag_group(p)
-                .p(px(14.0))
-                .gap(px(10.0))
+                                        },
+                                    );
+                                },
+                            ))
+                            .into_any_element(),
+                    ),
+                    p,
+                ))
                 .child(
                     div()
+                        .w_full()
+                        .p(px(14.0))
                         .flex()
-                        .items_center()
-                        .justify_between()
+                        .flex_col()
                         .gap(px(10.0))
-                        .child(
+                        .child(form_hint(status_line, p))
+                        .child(if all_urls.is_empty() {
+                            div()
+                                .text_size(gpui_kit::Rems(12.0 / 16.0))
+                                .text_color(p.muted)
+                                .child("No active LAN URLs. Enable LAN Control and save settings to generate URLs.")
+                                .into_any_element()
+                        } else {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(gpui_kit::Rems(12.5 / 16.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text)
-                                        .child("Mobile Access URLs & Active Sessions"),
-                                )
-                                .child(form_hint(status_line, p)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
                                 .gap(px(6.0))
-                                .child(action_btn(
-                                    "btn-refresh-lan",
-                                    "Refresh",
-                                    None,
-                                    BtnVariant::Ghost,
-                                    false,
-                                    true,
-                                    p,
-                                    move |_, _, cx| {
-                                        refresh_lan_status(h_ref.clone(), cx);
-                                    },
-                                ))
-                                .child(action_btn(
-                                    "btn-revoke-lan",
-                                    "Sign Out All Devices",
-                                    None,
-                                    BtnVariant::DangerOutline,
-                                    false,
-                                    true,
-                                    p,
-                                    move |_, _, cx| {
-                                        let h_cb = h_rev.clone();
-                                        let st_cb = st_rev.clone();
-                                        CoreBridge::global(cx).clone().invoke(
-                                            "latch:revoke-lan-sessions",
-                                            vec![],
-                                            cx,
-                                            move |outcome, cx| {
-                                                if let Some(status_val) = outcome
-                                                    .response
-                                                    .result
-                                                    .as_ref()
-                                                    .and_then(|v| v.get("status"))
-                                                {
-                                                    let parsed =
-                                                        LanStatusView::from_value(status_val);
-                                                    h_cb.update(cx, |m, cx| {
-                                                        m.settings_form.lan_status = parsed;
-                                                        cx.notify();
-                                                    });
-                                                }
-                                                st_cb.update(cx, |s, cx| {
-                                                    s.push_toast(
-                                                        "Signed out all mobile devices",
-                                                        ToastKind::Info,
-                                                        cx,
-                                                    );
-                                                });
-                                            },
-                                        );
-                                    },
-                                )),
-                        ),
-                )
-                .child(if all_urls.is_empty() {
-                    div()
-                        .text_size(gpui_kit::Rems(12.0 / 16.0))
-                        .text_color(p.muted)
-                        .child("No active LAN URLs. Enable LAN Control and save settings to generate URLs.")
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .children(all_urls.into_iter().enumerate().map(|(idx, (url, kind))| {
-                            let url_copy = url.clone();
-                            let st_u = store.clone();
-                            div()
-                                .id(SharedString::from(format!("lan-url-row-{idx}")))
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded(px(7.0))
-                                .bg(p.surface)
-                                .border_1()
-                                .border_color(p.border)
-                                .cursor_pointer()
-                                .hover(move |s| s.border_color(p.border_strong))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        url_copy.clone(),
-                                    ));
-                                    st_u.update(cx, |s, cx| {
-                                        s.push_toast("Copied LAN URL", ToastKind::Success, cx);
-                                    });
-                                })
-                                .child(
+                                .children(all_urls.into_iter().enumerate().map(|(idx, (url, kind))| {
+                                    let url_copy = url.clone();
+                                    let st_u = store.clone();
                                     div()
+                                        .id(SharedString::from(format!("lan-url-row-{idx}")))
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .rounded(px(7.0))
+                                        .bg(p.surface)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.border_color(p.border_strong))
                                         .flex()
                                         .items_center()
+                                        .justify_between()
                                         .gap(px(8.0))
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                url_copy.clone(),
+                                            ));
+                                            st_u.update(cx, |s, cx| {
+                                                s.push_toast("Copied LAN URL", ToastKind::Success, cx);
+                                            });
+                                        })
                                         .child(
                                             div()
-                                                .px(px(6.0))
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .bg(p.accent_soft)
-                                                .text_size(gpui_kit::Rems(10.5 / 16.0))
-                                                .text_color(p.accent)
-                                                .child(kind),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(p.accent_soft)
+                                                        .text_size(gpui_kit::Rems(10.5 / 16.0))
+                                                        .text_color(p.accent)
+                                                        .child(kind),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(gpui_kit::Rems(12.0 / 16.0))
+                                                        .text_color(p.text)
+                                                        .child(url),
+                                                ),
                                         )
                                         .child(
-                                            div()
-                                                .text_size(gpui_kit::Rems(12.0 / 16.0))
-                                                .text_color(p.text)
-                                                .child(url),
-                                        ),
-                                )
-                                .child(
-                                    Icon::new(IconName::Copy)
-                                        .size(icon_size_for_font(12.0))
-                                        .text_color(p.muted),
-                                )
-                        }))
-                        .into_any_element()
-                }),
+                                            Icon::new(IconName::Copy)
+                                                .size(icon_size_for_font(12.0))
+                                                .text_color(p.muted),
+                                        )
+                                }))
+                                .into_any_element()
+                        }),
+                ),
         )
 }
 
@@ -1754,8 +1768,11 @@ fn render_tab_browser(
     store: &Entity<AppStore>,
     open_dd: Option<&str>,
     p: LatchPalette,
+    cx: &App,
 ) -> impl IntoElement {
     let d = &sf.draft;
+    let notifier_port = CoreBridge::global(cx).notifier_port;
+    let notifier_port_ok = notifier_port == DEFAULT_NOTIFIER_PORT;
     let res_label = match d.screenshot_resolution.as_str() {
         "1080p" => "1920×1080 (1080p) — High Detail",
         "480p" => "480p (854×480) — Fast / Low Token Usage",
@@ -1811,54 +1828,59 @@ fn render_tab_browser(
         .flex_col()
         .gap(px(14.0))
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(form_label("Headless Browser Screenshot Resolution", p))
-                .child(modal_select_dropdown(
-                    "btn-set-ss-res",
-                    "pop-set-ss-res",
-                    res_label,
-                    vec![
-                        (
-                            "720p".to_string(),
-                            "720p (1280×720) — Balanced Default".to_string(),
-                        ),
-                        (
-                            "1080p".to_string(),
-                            "1920×1080 (1080p) — High Detail".to_string(),
-                        ),
-                        (
-                            "480p".to_string(),
-                            "480p (854×480) — Fast / Low Token Usage".to_string(),
-                        ),
-                    ],
-                    open_dd == Some("set-res"),
-                    false,
+            ag_group(p)
+                .child(settings_card_header("HEADLESS BROWSER & SCREENSHOTS", None, p))
+                .child(settings_row(
+                    "Screenshot Resolution",
+                    "Default viewport size used by browser_screenshot captures",
+                    true,
                     p,
-                    move |_, _, cx| {
-                        h_res_tog.update(cx, |m, cx| {
-                            m.open_dropdown = if m.open_dropdown.as_deref() == Some("set-res") {
-                                None
-                            } else {
-                                Some("set-res".to_string())
-                            };
-                            cx.notify();
-                        });
-                    },
-                    move |val, _, cx| {
-                        h_res_pick.update(cx, |m, cx| {
-                            m.settings_form.draft.screenshot_resolution = val;
-                            m.open_dropdown = None;
-                            cx.notify();
-                        });
-                    },
+                    div().w(px(290.0)).child(modal_select_dropdown(
+                        "btn-set-ss-res",
+                        "pop-set-ss-res",
+                        res_label,
+                        vec![
+                            (
+                                "720p".to_string(),
+                                "720p (1280×720) — Balanced Default".to_string(),
+                            ),
+                            (
+                                "1080p".to_string(),
+                                "1920×1080 (1080p) — High Detail".to_string(),
+                            ),
+                            (
+                                "480p".to_string(),
+                                "480p (854×480) — Fast / Low Token Usage".to_string(),
+                            ),
+                        ],
+                        open_dd == Some("set-res"),
+                        false,
+                        p,
+                        move |_, _, cx| {
+                            h_res_tog.update(cx, |m, cx| {
+                                m.open_dropdown = if m.open_dropdown.as_deref() == Some("set-res") {
+                                    None
+                                } else {
+                                    Some("set-res".to_string())
+                                };
+                                cx.notify();
+                            });
+                        },
+                        move |val, _, cx| {
+                            h_res_pick.update(cx, |m, cx| {
+                                m.settings_form.draft.screenshot_resolution = val;
+                                m.open_dropdown = None;
+                                cx.notify();
+                            });
+                        },
+                    )),
                 ))
-                .child(form_checkbox_row(
+                .child(settings_toggle_row(
                     "chk-enable-browser",
-                    "Enable Headless Browser & Screenshot Tools (Edge / Chrome)",
+                    "Enable Headless Browser & Screenshot Tools",
+                    "Allow Edge / Chrome CDP navigation, interaction, and visual captures",
                     d.enable_browser_tool,
+                    true,
                     p,
                     move |_, _, cx| {
                         h_b1.update(cx, |m, cx| {
@@ -1868,10 +1890,12 @@ fn render_tab_browser(
                         });
                     },
                 ))
-                .child(form_checkbox_row(
+                .child(settings_toggle_row(
                     "chk-allow-ext-urls",
-                    "Allow Browser to visit external URLs (outside localhost)",
+                    "Allow External URLs",
+                    "Permit the headless browser to navigate outside localhost / 127.0.0.1",
                     d.browser_allow_external_urls,
+                    false,
                     p,
                     move |_, _, cx| {
                         h_b2.update(cx, |m, cx| {
@@ -1885,394 +1909,366 @@ fn render_tab_browser(
         // Desktop Toast & Sound Alerts card
         .child(
             ag_group(p)
-                .p(px(14.0))
-                .gap(px(10.0))
-                .child(
+                .child(settings_card_header(
+                    "DESKTOP TOAST & SOUND ALERTS",
+                    Some(
+                        status_pill(
+                            if notifier_port_ok {
+                                format!("Ready · :{notifier_port}")
+                            } else {
+                                format!("Fallback :{notifier_port}")
+                            },
+                            notifier_port_ok,
+                            p,
+                        )
+                        .into_any_element(),
+                    ),
+                    p,
+                ))
+                .when(!notifier_port_ok, |this| {
+                    this.child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .border_b_1()
+                            .border_color(p.border)
+                            .child(form_hint(
+                                "Port 3789 was already in use at startup, so Latch bound to a fallback port. The Chrome/Edge extension expects 127.0.0.1:3789 — close the conflicting process and restart Latch.",
+                                p,
+                            )),
+                    )
+                })
+                .child(settings_toggle_row(
+                    "chk-notif-enabled",
+                    "Enable Desktop Toasts",
+                    "Show always-on-top native overlay toasts for internal approvals and the browser extension",
+                    d.desktop_notifications_enabled,
+                    true,
+                    p,
+                    move |_, _, cx| {
+                        h_n1.update(cx, |m, cx| {
+                            m.settings_form.draft.desktop_notifications_enabled =
+                                !m.settings_form.draft.desktop_notifications_enabled;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(settings_toggle_row(
+                    "chk-notif-internal",
+                    "Internal Latch Approval Alerts",
+                    "Notify when Latch prompts for deletes, risky commands, or review approvals",
+                    d.notify_internal_approvals,
+                    true,
+                    p,
+                    move |_, _, cx| {
+                        h_n2.update(cx, |m, cx| {
+                            m.settings_form.draft.notify_internal_approvals =
+                                !m.settings_form.draft.notify_internal_approvals;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(settings_toggle_row(
+                    "chk-notif-sound",
+                    "Play Sound Alert",
+                    "Play the selected chime preset alongside desktop toast alerts",
+                    d.desktop_notification_sound,
+                    true,
+                    p,
+                    move |_, _, cx| {
+                        h_n3.update(cx, |m, cx| {
+                            m.settings_form.draft.desktop_notification_sound =
+                                !m.settings_form.draft.desktop_notification_sound;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(settings_row(
+                    "Approval Sound",
+                    "Chime played for approval prompts",
+                    true,
+                    p,
+                    div().w(px(260.0)).child(modal_select_dropdown(
+                        "btn-set-sound-ap",
+                        "pop-set-sound-ap",
+                        preset_label(&d.desktop_notification_preset),
+                        sound_presets.clone(),
+                        open_dd == Some("set-sound-ap"),
+                        true,
+                        p,
+                        move |_, _, cx| {
+                            h_p1_tog.update(cx, |m, cx| {
+                                m.open_dropdown = if m.open_dropdown.as_deref()
+                                    == Some("set-sound-ap")
+                                {
+                                    None
+                                } else {
+                                    Some("set-sound-ap".to_string())
+                                };
+                                cx.notify();
+                            });
+                        },
+                        move |val, _, cx| {
+                            h_p1_pick.update(cx, |m, cx| {
+                                m.settings_form.draft.desktop_notification_preset = val;
+                                m.open_dropdown = None;
+                                cx.notify();
+                            });
+                        },
+                    )),
+                ))
+                .child(settings_row(
+                    "Response Finished Sound",
+                    "Chime played when Gemini, Claude, or ChatGPT finishes a turn",
+                    true,
+                    p,
+                    div().w(px(260.0)).child(modal_select_dropdown(
+                        "btn-set-sound-done",
+                        "pop-set-sound-done",
+                        preset_label(&d.desktop_notification_done_preset),
+                        sound_presets,
+                        open_dd == Some("set-sound-done"),
+                        true,
+                        p,
+                        move |_, _, cx| {
+                            h_p2_tog.update(cx, |m, cx| {
+                                m.open_dropdown = if m.open_dropdown.as_deref()
+                                    == Some("set-sound-done")
+                                {
+                                    None
+                                } else {
+                                    Some("set-sound-done".to_string())
+                                };
+                                cx.notify();
+                            });
+                        },
+                        move |val, _, cx| {
+                            h_p2_pick.update(cx, |m, cx| {
+                                m.settings_form
+                                    .draft
+                                    .desktop_notification_done_preset = val;
+                                m.open_dropdown = None;
+                                cx.notify();
+                            });
+                        },
+                    )),
+                ))
+                .child(settings_row(
+                    "Alert Volume & Preview",
+                    "Adjust chime volume (10% – 100%) and preview desktop toasts",
+                    false,
+                    p,
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
+                        .gap(px(6.0))
+                        .child(action_btn(
+                            "btn-vol-dec",
+                            "−",
+                            None,
+                            BtnVariant::Secondary,
+                            vol <= 10,
+                            true,
+                            p,
+                            move |_, _, cx| {
+                                h_vol_dec.update(cx, |m, cx| {
+                                    m.settings_form.draft.desktop_notification_volume = m
+                                        .settings_form
+                                        .draft
+                                        .desktop_notification_volume
+                                        .saturating_sub(5)
+                                        .max(10);
+                                    cx.notify();
+                                });
+                            },
+                        ))
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(gpui_kit::Rems(12.5 / 16.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text)
-                                        .child("Desktop Toast & Sound Alerts (Latch Overlay)"),
-                                )
-                                .child(form_hint(
-                                    "Always-on-top desktop toast rendered directly by Latch for internal approvals and the Chrome/Edge Chat Notifier.",
-                                    p,
-                                )),
+                                .min_w(px(40.0))
+                                .text_center()
+                                .text_size(gpui_kit::Rems(12.0 / 16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(format!("{vol}%")),
                         )
-                        .child(status_pill("Ready", true, p)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(form_checkbox_row(
-                            "chk-notif-enabled",
-                            "Enable Latch always-on-top desktop toasts",
-                            d.desktop_notifications_enabled,
+                        .child(action_btn(
+                            "btn-vol-inc",
+                            "+",
+                            None,
+                            BtnVariant::Secondary,
+                            vol >= 100,
+                            true,
                             p,
                             move |_, _, cx| {
-                                h_n1.update(cx, |m, cx| {
-                                    m.settings_form.draft.desktop_notifications_enabled =
-                                        !m.settings_form.draft.desktop_notifications_enabled;
+                                h_vol_inc.update(cx, |m, cx| {
+                                    m.settings_form.draft.desktop_notification_volume = (m
+                                        .settings_form
+                                        .draft
+                                        .desktop_notification_volume
+                                        + 5)
+                                    .min(100);
                                     cx.notify();
                                 });
                             },
                         ))
-                        .child(form_checkbox_row(
-                            "chk-notif-internal",
-                            "Notify on internal Latch approvals (deletes, risky commands, reviews)",
-                            d.notify_internal_approvals,
+                        .child(div().w(px(4.0)))
+                        .child(action_btn(
+                            "btn-test-ap-toast",
+                            "Test Approval",
+                            None,
+                            BtnVariant::Secondary,
+                            false,
+                            true,
                             p,
                             move |_, _, cx| {
-                                h_n2.update(cx, |m, cx| {
-                                    m.settings_form.draft.notify_internal_approvals =
-                                        !m.settings_form.draft.notify_internal_approvals;
-                                    cx.notify();
-                                });
+                                CoreBridge::global(cx).clone().invoke_toast(
+                                    "latch:test-desktop-toast",
+                                    vec![json!({
+                                        "kind": "approval",
+                                        "soundEnabled": test_sound,
+                                        "soundPreset": test_preset,
+                                        "volume": vol
+                                    })],
+                                    Some("Sent test approval toast".to_string()),
+                                    cx,
+                                );
                             },
                         ))
-                        .child(form_checkbox_row(
-                            "chk-notif-sound",
-                            "Play sound alert with desktop toasts",
-                            d.desktop_notification_sound,
+                        .child(action_btn(
+                            "btn-test-done-toast",
+                            "Test Finished",
+                            None,
+                            BtnVariant::Secondary,
+                            false,
+                            true,
                             p,
                             move |_, _, cx| {
-                                h_n3.update(cx, |m, cx| {
-                                    m.settings_form.draft.desktop_notification_sound =
-                                        !m.settings_form.draft.desktop_notification_sound;
-                                    cx.notify();
-                                });
+                                CoreBridge::global(cx).clone().invoke_toast(
+                                    "latch:test-desktop-toast",
+                                    vec![json!({
+                                        "kind": "done",
+                                        "soundEnabled": test_sound,
+                                        "soundPreset": test_done_preset,
+                                        "volume": vol
+                                    })],
+                                    Some("Sent test finished toast".to_string()),
+                                    cx,
+                                );
                             },
                         )),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .child(form_label("Approval Sound", p))
-                                .child(modal_select_dropdown(
-                                    "btn-set-sound-ap",
-                                    "pop-set-sound-ap",
-                                    preset_label(&d.desktop_notification_preset),
-                                    sound_presets.clone(),
-                                    open_dd == Some("set-sound-ap"),
-                                    true,
-                                    p,
-                                    move |_, _, cx| {
-                                        h_p1_tog.update(cx, |m, cx| {
-                                            m.open_dropdown = if m.open_dropdown.as_deref()
-                                                == Some("set-sound-ap")
-                                            {
-                                                None
-                                            } else {
-                                                Some("set-sound-ap".to_string())
-                                            };
-                                            cx.notify();
-                                        });
-                                    },
-                                    move |val, _, cx| {
-                                        h_p1_pick.update(cx, |m, cx| {
-                                            m.settings_form.draft.desktop_notification_preset = val;
-                                            m.open_dropdown = None;
-                                            cx.notify();
-                                        });
-                                    },
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .child(form_label("Response Finished Sound", p))
-                                .child(modal_select_dropdown(
-                                    "btn-set-sound-done",
-                                    "pop-set-sound-done",
-                                    preset_label(&d.desktop_notification_done_preset),
-                                    sound_presets,
-                                    open_dd == Some("set-sound-done"),
-                                    true,
-                                    p,
-                                    move |_, _, cx| {
-                                        h_p2_tog.update(cx, |m, cx| {
-                                            m.open_dropdown = if m.open_dropdown.as_deref()
-                                                == Some("set-sound-done")
-                                            {
-                                                None
-                                            } else {
-                                                Some("set-sound-done".to_string())
-                                            };
-                                            cx.notify();
-                                        });
-                                    },
-                                    move |val, _, cx| {
-                                        h_p2_pick.update(cx, |m, cx| {
-                                            m.settings_form
-                                                .draft
-                                                .desktop_notification_done_preset = val;
-                                            m.open_dropdown = None;
-                                            cx.notify();
-                                        });
-                                    },
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(form_label("Alert Volume", p))
-                                .child(action_btn(
-                                    "btn-vol-dec",
-                                    "−",
-                                    None,
-                                    BtnVariant::Secondary,
-                                    vol <= 10,
-                                    true,
-                                    p,
-                                    move |_, _, cx| {
-                                        h_vol_dec.update(cx, |m, cx| {
-                                            m.settings_form.draft.desktop_notification_volume = m
-                                                .settings_form
-                                                .draft
-                                                .desktop_notification_volume
-                                                .saturating_sub(5)
-                                                .max(10);
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .min_w(px(40.0))
-                                        .text_center()
-                                        .text_size(gpui_kit::Rems(12.0 / 16.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text)
-                                        .child(format!("{vol}%")),
-                                )
-                                .child(action_btn(
-                                    "btn-vol-inc",
-                                    "+",
-                                    None,
-                                    BtnVariant::Secondary,
-                                    vol >= 100,
-                                    true,
-                                    p,
-                                    move |_, _, cx| {
-                                        h_vol_inc.update(cx, |m, cx| {
-                                            m.settings_form.draft.desktop_notification_volume = (m
-                                                .settings_form
-                                                .draft
-                                                .desktop_notification_volume
-                                                + 5)
-                                            .min(100);
-                                            cx.notify();
-                                        });
-                                    },
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(action_btn(
-                                    "btn-test-ap-toast",
-                                    "Test Approval",
-                                    None,
-                                    BtnVariant::Secondary,
-                                    false,
-                                    true,
-                                    p,
-                                    move |_, _, cx| {
-                                        CoreBridge::global(cx).clone().invoke_toast(
-                                            "latch:test-desktop-toast",
-                                            vec![json!({
-                                                "kind": "approval",
-                                                "playSound": test_sound,
-                                                "soundPreset": test_preset,
-                                                "volume": vol
-                                            })],
-                                            Some("Sent test approval toast".to_string()),
-                                            cx,
-                                        );
-                                    },
-                                ))
-                                .child(action_btn(
-                                    "btn-test-done-toast",
-                                    "Test Finished",
-                                    None,
-                                    BtnVariant::Secondary,
-                                    false,
-                                    true,
-                                    p,
-                                    move |_, _, cx| {
-                                        CoreBridge::global(cx).clone().invoke_toast(
-                                            "latch:test-desktop-toast",
-                                            vec![json!({
-                                                "kind": "done",
-                                                "playSound": test_sound,
-                                                "soundPreset": test_done_preset,
-                                                "volume": vol
-                                            })],
-                                            Some("Sent test finished toast".to_string()),
-                                            cx,
-                                        );
-                                    },
-                                )),
-                        ),
-                ),
+                )),
         )
         // AI Chat Approval Notifier (Chrome / Edge Extension)
         .child(
             ag_group(p)
-                .p(px(14.0))
-                .gap(px(10.0))
-                .child(
+                .child(settings_card_header(
+                    "AI CHAT APPROVAL NOTIFIER (CHROME / EDGE)",
+                    Some(
+                        status_pill(
+                            if notifier_port_ok {
+                                "Ready"
+                            } else {
+                                "Port Mismatch"
+                            },
+                            notifier_port_ok,
+                            p,
+                        )
+                        .into_any_element(),
+                    ),
+                    p,
+                ))
+                .child(settings_row(
+                    "Auto-Synced Extension Folder",
+                    "Read-only extension that alerts Latch when Gemini, Claude, or ChatGPT waits or finishes",
+                    true,
+                    p,
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(gpui_kit::Rems(12.5 / 16.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text)
-                                        .child("AI Chat Approval Notifier (Chrome / Edge Extension)"),
-                                )
-                                .child(form_hint(
-                                    "Read-only browser extension that sends alerts straight to Latch when Gemini, Claude, or ChatGPT waits for approval or finishes.",
-                                    p,
-                                )),
-                        )
-                        .child(status_pill("Ready", true, p)),
-                )
+                        .gap(px(6.0))
+                        .child(action_btn(
+                            "btn-copy-ext-path",
+                            "Copy Path",
+                            None,
+                            BtnVariant::Secondary,
+                            false,
+                            true,
+                            p,
+                            move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(ext_copy.clone()));
+                                st_ext_copy.update(cx, |s, cx| {
+                                    s.push_toast(
+                                        "Copied extension folder path",
+                                        ToastKind::Success,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ))
+                        .child(action_btn(
+                            "btn-open-ext-folder",
+                            "Open Folder",
+                            None,
+                            BtnVariant::Ghost,
+                            false,
+                            true,
+                            p,
+                            move |_, _, cx| {
+                                CoreBridge::global(cx).clone().invoke_toast(
+                                    "latch:open-folder",
+                                    vec![Value::String(ext_open.clone())],
+                                    None,
+                                    cx,
+                                );
+                            },
+                        ))
+                        .child(action_btn(
+                            "btn-open-ext-setup",
+                            "Setup Extension…",
+                            None,
+                            BtnVariant::Primary,
+                            false,
+                            true,
+                            p,
+                            move |_, _, cx| {
+                                st_ext_guide.update(cx, |s, cx| {
+                                    s.open_modal(ActiveModal::ChromeExtGuide, cx);
+                                });
+                            },
+                        )),
+                ))
                 .child(
                     div()
                         .w_full()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(p.surface_2)
-                        .border_1()
-                        .border_color(p.border)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(form_hint("Auto-Synced Extension Folder", p))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(gpui_kit::Rems(11.5 / 16.0))
-                                        .text_color(p.text)
-                                        .child(ext_path),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .flex_shrink_0()
-                                .child(action_btn(
-                                    "btn-copy-ext-path",
-                                    "Copy Path",
-                                    None,
-                                    BtnVariant::Secondary,
-                                    false,
-                                    true,
-                                    p,
-                                    move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            ext_copy.clone(),
-                                        ));
-                                        st_ext_copy.update(cx, |s, cx| {
-                                            s.push_toast(
-                                                "Copied extension folder path",
-                                                ToastKind::Success,
-                                                cx,
-                                            );
-                                        });
-                                    },
-                                ))
-                                .child(action_btn(
-                                    "btn-open-ext-folder",
-                                    "Open Folder",
-                                    None,
-                                    BtnVariant::Ghost,
-                                    false,
-                                    true,
-                                    p,
-                                    move |_, _, cx| {
-                                        CoreBridge::global(cx).clone().invoke_toast(
-                                            "latch:open-folder",
-                                            vec![Value::String(ext_open.clone())],
-                                            None,
-                                            cx,
-                                        );
-                                    },
-                                ))
-                                .child(action_btn(
-                                    "btn-open-ext-setup",
-                                    "Setup Extension…",
-                                    None,
-                                    BtnVariant::Primary,
-                                    false,
-                                    true,
-                                    p,
-                                    move |_, _, cx| {
-                                        st_ext_guide.update(cx, |s, cx| {
-                                            s.open_modal(ActiveModal::ChromeExtGuide, cx);
-                                        });
-                                    },
-                                )),
-                        ),
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .truncate()
+                        .text_size(gpui_kit::Rems(11.5 / 16.0))
+                        .text_color(p.muted)
+                        .child(ext_path),
                 ),
         )
+}
+
+fn settings_card_header(
+    caption: &'static str,
+    right: Option<gpui_kit::AnyElement>,
+    p: LatchPalette,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .px(px(14.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(p.border)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(field_caption(caption, p))
+        .when_some(right, |this, el| {
+            this.child(div().flex_shrink_0().child(el))
+        })
 }
 
 fn settings_row(
@@ -2305,9 +2301,81 @@ fn settings_row(
                         .text_color(p.text)
                         .child(title),
                 )
-                .child(div().text_size(gpui_kit::Rems(11.5 / 16.0)).text_color(p.muted).child(subtitle)),
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .text_size(gpui_kit::Rems(11.5 / 16.0))
+                        .text_color(p.muted)
+                        .child(subtitle),
+                ),
         )
-        .child(control)
+        .child(div().flex_shrink_0().child(control))
+}
+
+fn settings_toggle_row(
+    id: impl Into<gpui_kit::ElementId>,
+    title: &'static str,
+    subtitle: &'static str,
+    checked: bool,
+    border_bottom: bool,
+    p: LatchPalette,
+    on_toggle: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w_full()
+        .px(px(14.0))
+        .py(px(11.0))
+        .when(border_bottom, |this| this.border_b_1().border_color(p.border))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.surface_hover))
+        .on_click(move |ev, win, cx| {
+            cx.stop_propagation();
+            on_toggle(ev, win, cx);
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(gpui_kit::Rems(12.5 / 16.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .text_size(gpui_kit::Rems(11.5 / 16.0))
+                        .text_color(p.muted)
+                        .child(subtitle),
+                ),
+        )
+        .child(
+            div()
+                .w(px(16.0))
+                .h(px(16.0))
+                .rounded(px(4.5))
+                .border_1()
+                .border_color(if checked { p.accent } else { p.border_strong })
+                .bg(if checked { p.accent } else { p.input_bg })
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .text_color(p.accent_fg)
+                .when(checked, |c| {
+                    c.child(Icon::new(IconName::Check).size(icon_size_for_font(10.5)))
+                }),
+        )
 }
 
 fn number_field(
@@ -2324,7 +2392,7 @@ fn number_field(
         .child(Input::new(state).h(px(36.0)))
 }
 
-fn status_pill(label: &'static str, active: bool, p: LatchPalette) -> impl IntoElement {
+fn status_pill(label: impl Into<SharedString>, active: bool, p: LatchPalette) -> impl IntoElement {
     div()
         .px(px(8.0))
         .py(px(2.0))
@@ -2335,5 +2403,5 @@ fn status_pill(label: &'static str, active: bool, p: LatchPalette) -> impl IntoE
         .text_size(gpui_kit::Rems(11.0 / 16.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if active { p.green } else { p.muted })
-        .child(label)
+        .child(label.into())
 }

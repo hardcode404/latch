@@ -296,8 +296,33 @@ pub fn find_cached_rule_content(
         return Some(found.content.clone());
     }
     if !folder.is_empty() && !file_name.is_empty() {
-        let candidate = std::path::Path::new(folder).join(file_name);
-        if let Ok(text) = std::fs::read_to_string(candidate) {
+        let norm_name = file_name.trim().replace('\\', "/");
+        let allowed = matches!(
+            norm_name.as_str(),
+            ".latchrules"
+                | "AGENTS.md"
+                | "CLAUDE.md"
+                | "GEMINI.md"
+                | ".cursorrules"
+                | ".windsurfrules"
+                | ".clinerules"
+                | ".github/copilot-instructions.md"
+        );
+        if !allowed {
+            return None;
+        }
+        let dir = std::path::Path::new(folder);
+        let canon_dir = std::fs::canonicalize(dir).ok()?;
+        let candidate = dir.join(norm_name);
+        let sym_meta = std::fs::symlink_metadata(&candidate).ok()?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() || sym_meta.len() > 1024 * 1024 {
+            return None;
+        }
+        let canon_file = std::fs::canonicalize(&candidate).ok()?;
+        if !canon_file.starts_with(&canon_dir) {
+            return None;
+        }
+        if let Ok(text) = std::fs::read_to_string(&canon_file) {
             return Some(text);
         }
     }

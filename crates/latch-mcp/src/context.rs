@@ -1,12 +1,17 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::sandbox::{format_iso_utc, path_basename, relative_path, unix_ms};
+
+static CTX_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const CHARS_PER_TOKEN: usize = 4;
 pub const DEFAULT_BUDGET_TOKENS: u64 = 512_000;
@@ -23,15 +28,7 @@ pub const DEFAULT_METER_KEY: &str = "__default__";
 
 pub fn random_hex(bytes_len: usize) -> String {
     let mut buf = vec![0u8; bytes_len];
-    if getrandom::fill(&mut buf).is_err() {
-        let mut seed = unix_ms() ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        for b in &mut buf {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            *b = (seed >> 33) as u8;
-        }
-    }
+    getrandom::fill(&mut buf).expect("OS cryptographic RNG (getrandom) unavailable");
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes_len * 2);
     for b in buf {
@@ -43,7 +40,7 @@ pub fn random_hex(bytes_len: usize) -> String {
 
 pub fn generate_uuid_v4() -> String {
     let mut b = [0u8; 16];
-    let _ = getrandom::fill(&mut b);
+    getrandom::fill(&mut b).expect("OS cryptographic RNG (getrandom) unavailable");
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -403,7 +400,7 @@ impl ContextCompactor {
             warn_ratio,
             urgent_ratio,
             image_tokens,
-            idle_reset_ms: idle_reset_min * 60_000,
+            idle_reset_ms: idle_reset_min.saturating_mul(60_000),
             brand_title: if brand_title.trim().is_empty() {
                 "Latch".to_string()
             } else {
@@ -612,7 +609,7 @@ impl ContextCompactor {
             self.image_tokens = it;
         }
         if let Some(ir) = patch.get("idleResetMinutes").and_then(|v| v.as_u64()) {
-            self.idle_reset_ms = ir * 60_000;
+            self.idle_reset_ms = ir.saturating_mul(60_000);
         }
         if let Some(bt) = patch.get("brandTitle").and_then(|v| v.as_str()) {
             if !bt.trim().is_empty() {
@@ -924,13 +921,39 @@ impl ContextCompactor {
             return;
         }
         let idx_file = dir.join("index.json");
-        let tmp = dir.join("index.json.tmp");
+        let seq = CTX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(
+            "index.json.{}-{}-{seq}.tmp",
+            std::process::id(),
+            unix_ms()
+        ));
         let payload = json!({ "checkpoints": entries });
         if let Ok(s) = serde_json::to_string_pretty(&payload) {
             if fs::write(&tmp, s).is_ok() {
-                let _ = fs::rename(&tmp, &idx_file);
+                if fs::rename(&tmp, &idx_file).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp);
             }
         }
+    }
+
+    fn safe_checkpoint_md_path(dir: &Path, id: &str) -> Option<PathBuf> {
+        if !is_valid_id(id) {
+            return None;
+        }
+        let canon_dir = fs::canonicalize(dir).ok()?;
+        let candidate = dir.join(format!("{id}.md"));
+        let sym_meta = fs::symlink_metadata(&candidate).ok()?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            return None;
+        }
+        let canon_file = fs::canonicalize(&candidate).ok()?;
+        if !canon_file.starts_with(&canon_dir) {
+            return None;
+        }
+        Some(canon_file)
     }
 
     pub fn read_index(&self, dir: &Path) -> Vec<CheckpointMeta> {
@@ -968,9 +991,16 @@ impl ContextCompactor {
         let mut dirty = false;
         for id in disk_ids {
             if !map.contains_key(&id) {
-                if let Ok(md) = fs::read_to_string(dir.join(format!("{id}.md"))) {
-                    map.insert(id.clone(), Self::parse_meta_from_markdown(&id, &md));
-                    dirty = true;
+                if let Some(md_path) = Self::safe_checkpoint_md_path(dir, &id) {
+                    let ok_size = fs::metadata(&md_path)
+                        .map(|m| m.len() <= 1024 * 1024)
+                        .unwrap_or(false);
+                    if ok_size {
+                        if let Ok(md) = fs::read_to_string(&md_path) {
+                            map.insert(id.clone(), Self::parse_meta_from_markdown(&id, &md));
+                            dirty = true;
+                        }
+                    }
                 }
             }
         }
@@ -1009,28 +1039,70 @@ impl ContextCompactor {
         }
         let overflow = entries.len() - MAX_CHECKPOINTS;
         for item in &entries[..overflow] {
-            let _ = fs::remove_file(dir.join(format!("{}.md", item.id)));
+            if let Some(md_path) = Self::safe_checkpoint_md_path(dir, &item.id) {
+                let _ = fs::remove_file(md_path);
+            }
         }
         self.write_index(dir, &entries[overflow..]);
     }
 
     fn git_status(root: &str) -> Option<Vec<String>> {
         let mut cmd = Command::new("git");
-        cmd.args(["status", "--short", "--branch"])
-            .current_dir(root)
-            .env_clear()
+        cmd.env_clear()
             .envs(crate::jobs::clean_child_env())
-            .stdin(std::process::Stdio::null());
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .arg("-c")
+            .arg("core.fsmonitor=false")
+            .args(["status", "--short", "--branch"])
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
-        let out = cmd.output().ok()?;
-        if !out.status.success() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn().ok()?;
+        let pid = child.id();
+        let stdout = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut s) = stdout {
+                let _ = s.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        crate::jobs::kill_process_tree_pid(pid);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let bytes = reader.join().unwrap_or_default();
+        if !status?.success() {
             return None;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = String::from_utf8_lossy(&bytes);
         let mut lines: Vec<String> = text
             .lines()
             .filter(|l| !l.is_empty())
@@ -1221,9 +1293,20 @@ impl ContextCompactor {
         }
 
         let file = dir.join(format!("{id}.md"));
-        let tmp = dir.join(format!("{id}.md.tmp"));
-        fs::write(&tmp, md.as_bytes()).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
+        let seq = CTX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(
+            "{id}.md.{}-{}-{seq}.tmp",
+            std::process::id(),
+            unix_ms()
+        ));
+        if let Err(e) = fs::write(&tmp, md.as_bytes()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        if let Err(e) = fs::rename(&tmp, &file) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
 
         let meta = CheckpointMeta {
             id: id.clone(),
@@ -1242,7 +1325,9 @@ impl ContextCompactor {
                 continue;
             }
             if !conv_id.is_empty() && e.conversation_id.eq_ignore_ascii_case(&conv_id) {
-                let _ = fs::remove_file(dir.join(format!("{}.md", e.id)));
+                if let Some(old_path) = Self::safe_checkpoint_md_path(&dir, &e.id) {
+                    let _ = fs::remove_file(old_path);
+                }
                 continue;
             }
             next_entries.push(e);
@@ -1286,13 +1371,6 @@ impl ContextCompactor {
         }) {
             return Ok(Some(m));
         }
-        if let Some(m) = entries
-            .iter()
-            .rev()
-            .find(|e| e.id.to_ascii_lowercase().starts_with(&q_lower))
-        {
-            return Ok(Some(m));
-        }
         Ok(None)
     }
 
@@ -1320,7 +1398,9 @@ impl ContextCompactor {
         let target = Self::resolve_entry(&entries, q)?
             .ok_or_else(|| format!("Conversation \"{q}\" not found in attached workspaces."))?
             .clone();
-        let md = fs::read_to_string(dir.join(format!("{}.md", target.id)))
+        let md_path = Self::safe_checkpoint_md_path(&dir, &target.id)
+            .ok_or_else(|| format!("Conversation \"{q}\" context file not found."))?;
+        let md = fs::read_to_string(md_path)
             .map_err(|_| format!("Conversation \"{q}\" context file not found."))?;
         let target_meter_id = if !target.conversation_id.is_empty() {
             target.conversation_id.clone()
@@ -1369,7 +1449,8 @@ impl ContextCompactor {
         let dir = self.store_dir_for(root);
         let entries = self.read_index(&dir);
         let target = Self::resolve_entry(&entries, id).ok()??.clone();
-        let content = fs::read_to_string(dir.join(format!("{}.md", target.id))).ok()?;
+        let md_path = Self::safe_checkpoint_md_path(&dir, &target.id)?;
+        let content = fs::read_to_string(md_path).ok()?;
         Some((target, content))
     }
 }
@@ -1390,7 +1471,9 @@ fn parse_iso_utc_ms(s: &str) -> Option<u64> {
     let hour: i64 = t_it.next()?.parse().ok()?;
     let min: i64 = t_it.next()?.parse().ok()?;
     let sec: i64 = t_it.next()?.parse().ok()?;
-    let ms: i64 = ms_str.chars().take(3).collect::<String>().parse().unwrap_or(0);
+    let ms_digits: String = ms_str.chars().take(3).collect();
+    let ms_padded = format!("{ms_digits:0<3}");
+    let ms: i64 = ms_padded.parse().unwrap_or(0);
     let days = days_from_civil(year, month, day);
     let total_secs = days * 86_400 + hour * 3600 + min * 60 + sec;
     if total_secs < 0 {
@@ -1453,6 +1536,15 @@ mod tests {
 
         let (priv_msg, _) = c.resume("", &root_str, true).unwrap();
         assert!(priv_msg.contains("disabled for privacy"));
+
+        // resolve_entry must reject short prefixes and unsafe index.json IDs.
+        let entries = c.list_checkpoint_entries(&root_str);
+        assert!(ContextCompactor::resolve_entry(&entries, "CONV").unwrap().is_none());
+        assert!(ContextCompactor::resolve_entry(&entries, "CONV-AAAA").unwrap().is_some());
+        let outside = base.join("outside.md");
+        fs::write(&outside, "SECRET").unwrap();
+        assert!(ContextCompactor::safe_checkpoint_md_path(&c.store_dir_for(&root_str), "../outside").is_none());
+        assert_eq!(parse_iso_utc_ms("2026-01-01T00:00:00.5Z"), parse_iso_utc_ms("2026-01-01T00:00:00.500Z"));
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -15,7 +15,10 @@ use latch_mcp::intel::{
     enforce_snapshot_budget, prune_orphan_snapshots, MAX_CONV_SNAPSHOT_BYTES,
     MAX_TOTAL_SNAPSHOT_BYTES,
 };
-use latch_mcp::sandbox::{prune_trash_dir, TRASH_MAX_AGE_MS, TRASH_MAX_BYTES};
+use latch_mcp::sandbox::{
+    assert_writable, atomic_write_file, get_forbidden_sandbox_reason, is_inside_folders,
+    normalize_lexical, prune_trash_dir, realpath_clean, TRASH_MAX_AGE_MS, TRASH_MAX_BYTES,
+};
 use latch_protocol::AppSettings;
 
 use crate::lan_server::hash_password;
@@ -56,6 +59,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_LOG_SEQ: AtomicU64 = AtomicU64::new(1);
+static INST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub enum CoreEvent {
@@ -155,6 +159,7 @@ struct InstanceRuntime {
     conversations: HashMap<String, Value>,
     context_usage: Value,
     commands: HashMap<String, Value>,
+    cleared_command_ids: HashSet<String>,
     approvals: Vec<Value>,
     server_restarts: u32,
     server_started_at: u64,
@@ -636,10 +641,18 @@ impl InstanceManager {
         let mut resolved_folders: Vec<String> = Vec::new();
         for f in raw_list {
             let p = Path::new(&f);
-            if !p.exists() {
-                return Err(format!("Selected folder does not exist: {f}"));
+            if !p.is_dir() {
+                return Err(format!("Selected folder does not exist or is not a directory: {f}"));
             }
-            let resolved = resolve_path_string(&f);
+            let real = realpath_clean(p)
+                .map_err(|e| format!("Could not resolve folder \"{f}\": {e}"))?;
+            if let Some(reason) = get_forbidden_sandbox_reason(&real) {
+                return Err(format!(
+                    "Security Violation: \"{}\" cannot be used as a project folder ({reason}).",
+                    real.display()
+                ));
+            }
+            let resolved = real.to_string_lossy().into_owned();
             if !resolved_folders
                 .iter()
                 .any(|x| x.eq_ignore_ascii_case(&resolved))
@@ -842,6 +855,7 @@ impl InstanceManager {
             };
             inst.server_started_at = unix_ms();
             inst.proc_gen = inst.proc_gen.wrapping_add(1);
+            inst.cleared_command_ids.clear();
             let gen = inst.proc_gen;
             let cfg = inst.config.clone();
             let active_folders = inst.active_folders();
@@ -1195,8 +1209,6 @@ impl InstanceManager {
             cfg.project_dir.clone(),
             "--http".to_string(),
             cfg.port.to_string(),
-            "--token".to_string(),
-            cfg.auth_token.clone(),
             "--approval-mode".to_string(),
             cfg.approval_mode.clone(),
             "--control-stdio".to_string(),
@@ -1211,6 +1223,8 @@ impl InstanceManager {
 
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let pinned_first = cfg
             .pinned_conversation_ids
@@ -1219,7 +1233,8 @@ impl InstanceManager {
             .unwrap_or_else(|| cfg.pinned_conversation_id.clone());
         let brand_icon = self.effective_brand_icon();
 
-        cmd.env("LATCH_HOME_DIR", &self.inner.latch_home)
+        cmd.env("LATCH_TOKEN", &cfg.auth_token)
+            .env("LATCH_HOME_DIR", &self.inner.latch_home)
             .env(
                 "LATCH_PINNED_CONVERSATIONS",
                 serde_json::to_string(&cfg.pinned_conversation_ids).unwrap_or_else(|_| "[]".into()),
@@ -1398,7 +1413,12 @@ impl InstanceManager {
             if inst.proc_gen != gen {
                 return;
             }
-            let entry = push_log_entry(inst, "server", "info", line, max_logs);
+            let level = if line.starts_with("[401-UNAUTHORIZED]") {
+                "warn"
+            } else {
+                "info"
+            };
+            let entry = push_log_entry(inst, "server", level, line, max_logs);
             let mut state_ser = None;
             if listening_hint && inst.server_status != "online" {
                 inst.server_status = "online".to_string();
@@ -1569,6 +1589,10 @@ impl InstanceManager {
                     let ser = serialize_instance(inst, &self.inner.context_store_dir, false);
                     let toast = if s.desktop_notifications_enabled && s.notify_internal_approvals {
                         Some(NotifyRequest {
+                            event_id: Some(format!(
+                                "internal:{id}:{}",
+                                value_to_id_string(&approval_id)
+                            )),
                             kind: Some("internal-approval".to_string()),
                             platform: Some("Latch".to_string()),
                             badge: Some("Approval".to_string()),
@@ -1944,6 +1968,7 @@ impl InstanceManager {
                 "cmd-start" => {
                     let cmd_id = value_to_id_string(evt.get("id").unwrap_or(&Value::Null));
                     if !cmd_id.is_empty() {
+                        inst.cleared_command_ids.remove(&cmd_id);
                         inst.commands.insert(
                             cmd_id.clone(),
                             json!({
@@ -2203,6 +2228,7 @@ impl InstanceManager {
             inst.tunnel_action_url.clear();
             inst.approvals.clear();
             mark_running_commands_exited(inst, "stopped");
+            inst.cleared_command_ids.clear();
             save_conversations_for_instance(&self.inner.latch_home, inst);
             let entry = push_log_entry(inst, "system", "info", "Instance stopped.", max_logs);
             let ser = serialize_instance(inst, &self.inner.context_store_dir, false);
@@ -2249,13 +2275,17 @@ impl InstanceManager {
                 }
                 st.instance_order.retain(|x| x != id);
                 save_instances_to_disk(&self.inner.latch_home, &st.instances, &st.instance_order);
-                let _ = fs::remove_file(self.inner.latch_home.join("gui-history").join(format!("{id}.json")));
-                let _ = fs::remove_file(
-                    self.inner
-                        .latch_home
-                        .join("gui-conversations")
-                        .join(format!("{id}.json")),
-                );
+                if let Some(stem) = safe_instance_file_stem(id) {
+                    let _ = fs::remove_file(
+                        self.inner.latch_home.join("gui-history").join(format!("{stem}.json")),
+                    );
+                    let _ = fs::remove_file(
+                        self.inner
+                            .latch_home
+                            .join("gui-conversations")
+                            .join(format!("{stem}.json")),
+                    );
+                }
             }
             existed
         };
@@ -2299,8 +2329,22 @@ impl InstanceManager {
             };
             let req = inst.approvals.remove(idx);
             let req_id_val = req.get("id").cloned().unwrap_or_else(|| approval_id.clone());
-            let prefix = if approved {
+            let expected_prefix = req
+                .get("commandPrefix")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let req_prefix = if approved {
                 always_allow_prefix.trim()
+            } else {
+                ""
+            };
+            // Only persist prefixes that match the pending request's server-generated suggestion.
+            let prefix = if !req_prefix.is_empty()
+                && !expected_prefix.is_empty()
+                && req_prefix.eq_ignore_ascii_case(expected_prefix)
+            {
+                expected_prefix
             } else {
                 ""
             };
@@ -2540,7 +2584,17 @@ impl InstanceManager {
             };
         }
 
-        // Offline fallback using disk step snapshot
+        // Offline fallback using disk step snapshot (strictly confined to active workspace folders)
+        let active_paths: Vec<PathBuf> = {
+            let st = self.inner.state.lock().unwrap();
+            let Some(inst) = st.instances.get(id) else {
+                return json!({ "ok": false, "error": "Instance not found." });
+            };
+            inst.active_folders()
+                .into_iter()
+                .filter_map(|f| realpath_clean(Path::new(&f)).ok().or_else(|| Some(PathBuf::from(f))))
+                .collect()
+        };
         let Some(snap) = load_step_snapshot(&self.inner.latch_home, conversation_id, step_id)
         else {
             return json!({ "ok": false, "error": "Disk snapshot not available for this step." });
@@ -2548,19 +2602,50 @@ impl InstanceManager {
         let Some(abs_path) = snap.get("absPath").and_then(Value::as_str) else {
             return json!({ "ok": false, "error": "Snapshot missing target path." });
         };
+        let norm_abs = normalize_lexical(Path::new(abs_path));
+        if !is_inside_folders(&norm_abs, &active_paths) {
+            return json!({ "ok": false, "error": "Security Violation: Snapshot path is outside active workspace folders." });
+        }
+        if let Err(e) = assert_writable(&norm_abs, &active_paths) {
+            return json!({ "ok": false, "error": e });
+        }
+        if let Ok(sym_meta) = fs::symlink_metadata(&norm_abs) {
+            if sym_meta.file_type().is_symlink() {
+                return json!({ "ok": false, "error": "Security Violation: Refusing to revert through a symbolic link." });
+            }
+        }
+        let mut probe = norm_abs.as_path();
+        while !probe.exists() {
+            match probe.parent() {
+                Some(p) if p != probe => probe = p,
+                _ => break,
+            }
+        }
+        let real_probe = match realpath_clean(probe) {
+            Ok(p) => p,
+            Err(e) => return json!({ "ok": false, "error": format!("Security Violation: Could not verify revert path: {e}") }),
+        };
+        if !is_inside_folders(&real_probe, &active_paths) {
+            return json!({ "ok": false, "error": "Security Violation: Revert path resolves outside active workspace folders." });
+        }
+        if let Err(e) = assert_writable(&real_probe, &active_paths) {
+            return json!({ "ok": false, "error": e });
+        }
+
         let op = snap.get("op").and_then(Value::as_str).unwrap_or("");
         let existed_before = snap
             .get("existedBefore")
             .and_then(Value::as_bool)
             .unwrap_or(true);
         if op == "create" && !existed_before {
-            let _ = fs::remove_file(abs_path);
-        } else if let Some(before) = snap.get("beforeContent").and_then(Value::as_str) {
-            if let Some(parent) = Path::new(abs_path).parent() {
-                let _ = fs::create_dir_all(parent);
+            if let Ok(meta) = fs::symlink_metadata(&norm_abs) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    let _ = fs::remove_file(&norm_abs);
+                }
             }
-            if let Err(e) = fs::write(abs_path, before) {
-                return json!({ "ok": false, "error": e.to_string() });
+        } else if let Some(before) = snap.get("beforeContent").and_then(Value::as_str) {
+            if let Err(e) = atomic_write_file(&norm_abs, before, &active_paths) {
+                return json!({ "ok": false, "error": e });
             }
         } else {
             return json!({ "ok": false, "error": "Snapshot content exceeded disk limit." });
@@ -2654,10 +2739,19 @@ impl InstanceManager {
     }
 
     pub fn add_folder_to_instance(&self, id: &str, folder_path: &str) -> Result<Option<Value>, String> {
-        if folder_path.trim().is_empty() || !Path::new(folder_path).exists() {
-            return Err("Selected folder does not exist.".to_string());
+        let p = Path::new(folder_path);
+        if folder_path.trim().is_empty() || !p.is_dir() {
+            return Err("Selected folder does not exist or is not a directory.".to_string());
         }
-        let resolved = resolve_path_string(folder_path);
+        let real = realpath_clean(p)
+            .map_err(|e| format!("Could not resolve folder \"{folder_path}\": {e}"))?;
+        if let Some(reason) = get_forbidden_sandbox_reason(&real) {
+            return Err(format!(
+                "Security Violation: \"{}\" cannot be used as a project folder ({reason}).",
+                real.display()
+            ));
+        }
+        let resolved = real.to_string_lossy().into_owned();
         let ser = {
             let mut st = self.inner.state.lock().unwrap();
             let max_logs = st.settings.max_log_lines as usize;
@@ -3809,46 +3903,53 @@ impl InstanceManager {
     }
 
     pub fn clear_exited_commands(&self, id: &str, folder_filter: &str) -> usize {
-        let (removed, ser) = {
+        let (removed_ids, ser) = {
             let mut st = self.inner.state.lock().unwrap();
             let Some(inst) = st.instances.get_mut(id) else {
                 return 0;
             };
-            let filter_lower = if folder_filter.trim().is_empty()
-                || folder_filter.eq_ignore_ascii_case("all")
-            {
-                String::new()
-            } else {
-                resolve_path_string(folder_filter).to_lowercase()
-            };
-            let before = inst.commands.len();
-            inst.commands.retain(|_, cmd| {
-                let running = cmd.get("status").and_then(Value::as_str) == Some("running");
-                if running {
-                    return true;
+            let filter_trimmed = folder_filter.trim();
+            let filter_all = filter_trimmed.is_empty() || filter_trimmed.eq_ignore_ascii_case("all");
+            let to_remove: Vec<String> = inst
+                .commands
+                .iter()
+                .filter(|(_, cmd)| {
+                    if cmd.get("status").and_then(Value::as_str) == Some("running") {
+                        return false;
+                    }
+                    if filter_all {
+                        return true;
+                    }
+                    command_matches_folder_filter(inst, cmd, filter_trimmed)
+                })
+                .map(|(cid, _)| cid.clone())
+                .collect();
+            for cid in &to_remove {
+                inst.commands.remove(cid);
+            }
+            if !to_remove.is_empty() {
+                if inst.cleared_command_ids.len() + to_remove.len() > 512 {
+                    inst.cleared_command_ids.clear();
                 }
-                if filter_lower.is_empty() {
-                    return false;
+                for cid in &to_remove {
+                    inst.cleared_command_ids.insert(cid.clone());
                 }
-                let cwd = cmd
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .map(|c| resolve_path_string(c).to_lowercase())
-                    .unwrap_or_default();
-                cwd != filter_lower
-            });
-            let removed = before - inst.commands.len();
-            let ser = if removed > 0 {
+                inst.send_control(json!({
+                    "type": "clear-jobs",
+                    "ids": to_remove,
+                }));
+            }
+            let ser = if !to_remove.is_empty() {
                 Some(serialize_instance(inst, &self.inner.context_store_dir, false))
             } else {
                 None
             };
-            (removed, ser)
+            (to_remove, ser)
         };
         if let Some(s) = ser {
             self.emit(CoreEvent::InstanceUpdated(s));
         }
-        removed
+        removed_ids.len()
     }
 
     pub fn get_command_output(&self, id: &str, cmd_id: &str) -> Option<Value> {
@@ -4000,6 +4101,72 @@ fn mark_running_commands_exited(inst: &mut InstanceRuntime, status: &str) {
     }
 }
 
+fn normalize_folder_key(p: &str) -> String {
+    let trimmed = p.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    resolve_path_string(trimmed)
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase()
+}
+
+fn command_matches_folder_filter(
+    inst: &InstanceRuntime,
+    cmd: &Value,
+    folder_filter: &str,
+) -> bool {
+    let trimmed = folder_filter.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+        return true;
+    }
+    let target = normalize_folder_key(trimmed);
+    if target.is_empty() {
+        return true;
+    }
+    let folders: Vec<&str> = if !inst.config.folders.is_empty() {
+        inst.config.folders.iter().map(String::as_str).collect()
+    } else if !inst.config.project_dir.is_empty() {
+        vec![inst.config.project_dir.as_str()]
+    } else {
+        Vec::new()
+    };
+    let cwd = cmd.get("cwd").and_then(Value::as_str).unwrap_or("");
+    let norm_cwd = normalize_folder_key(cwd);
+    if !norm_cwd.is_empty() && (norm_cwd == target || norm_cwd.starts_with(&format!("{target}/"))) {
+        return true;
+    }
+    let mut best = "";
+    let mut best_len = 0usize;
+    if !norm_cwd.is_empty() {
+        for f in &folders {
+            let nf = normalize_folder_key(f);
+            if nf.is_empty() {
+                continue;
+            }
+            if (norm_cwd == nf || norm_cwd.starts_with(&format!("{nf}/"))) && nf.len() > best_len {
+                best = f;
+                best_len = nf.len();
+            }
+        }
+    }
+    let owner = if !best.is_empty() {
+        best
+    } else if let Some(f) = cmd
+        .get("folder")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        f
+    } else if !inst.config.project_dir.is_empty() {
+        inst.config.project_dir.as_str()
+    } else {
+        folders.first().copied().unwrap_or("")
+    };
+    !owner.is_empty() && normalize_folder_key(owner) == target
+}
+
 fn apply_snapshot(inst: &mut InstanceRuntime, msg: &Value) {
     if let Some(files) = msg.get("files").and_then(Value::as_array) {
         inst.change_log.clear();
@@ -4047,7 +4214,7 @@ fn apply_snapshot(inst: &mut InstanceRuntime, msg: &Value) {
             }
         }
         for (cid, snap) in by_id {
-            if inst.commands.contains_key(&cid) {
+            if inst.commands.contains_key(&cid) || inst.cleared_command_ids.contains(&cid) {
                 continue;
             }
             let output = snap
@@ -4128,6 +4295,7 @@ fn create_runtime_state(mut cfg: InstanceConfig, settings: &AppSettings) -> Inst
             "sinceCheckpoint": Value::Null
         }),
         commands: HashMap::new(),
+        cleared_command_ids: HashSet::new(),
         approvals: Vec::new(),
         server_restarts: 0,
         server_started_at: 0,
@@ -4416,10 +4584,47 @@ fn load_settings_from_disk(latch_home: &Path) -> AppSettings {
     AppSettings::default()
 }
 
+fn safe_instance_file_stem(id: &str) -> Option<String> {
+    let clean: String = id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if clean.is_empty() || clean != id.trim() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn write_json_atomic(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let seq = INST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = PathBuf::from(format!(
+        "{}.{}-{}-{seq}.tmp",
+        path.display(),
+        std::process::id(),
+        unix_ms()
+    ));
+    if fs::write(&tmp, text).is_ok() {
+        if fs::rename(&tmp, path).is_err() {
+            if fs::write(path, text).is_err() {
+                let _ = fs::remove_file(&tmp);
+                return;
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 fn save_settings_to_disk(latch_home: &Path, settings: &AppSettings) {
     let _ = fs::create_dir_all(latch_home);
     if let Ok(text) = serde_json::to_string_pretty(settings) {
-        let _ = fs::write(latch_home.join("gui-settings.json"), text);
+        write_json_atomic(&latch_home.join("gui-settings.json"), &text);
     }
 }
 
@@ -4466,7 +4671,7 @@ fn load_archived_from_disk(latch_home: &Path) -> Vec<Value> {
 fn save_archived_to_disk(latch_home: &Path, archived: &[Value]) {
     let _ = fs::create_dir_all(latch_home);
     if let Ok(text) = serde_json::to_string_pretty(&json!({ "archived": archived })) {
-        let _ = fs::write(latch_home.join("gui-archived-conversations.json"), text);
+        write_json_atomic(&latch_home.join("gui-archived-conversations.json"), &text);
     }
 }
 
@@ -4549,14 +4754,15 @@ fn save_instances_to_disk(
         .filter_map(|id| instances.get(id).map(|i| &i.config))
         .collect();
     if let Ok(text) = serde_json::to_string_pretty(&json!({ "instances": list })) {
-        let _ = fs::write(latch_home.join("gui-instances.json"), text);
+        write_json_atomic(&latch_home.join("gui-instances.json"), &text);
     }
 }
 
 fn load_history_for_instance(latch_home: &Path, inst: &mut InstanceRuntime) {
-    let p = latch_home
-        .join("gui-history")
-        .join(format!("{}.json", inst.config.id));
+    let Some(stem) = safe_instance_file_stem(&inst.config.id) else {
+        return;
+    };
+    let p = latch_home.join("gui-history").join(format!("{stem}.json"));
     if let Ok(raw) = fs::read_to_string(&p) {
         if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
             if let Some(arr) = parsed.get("history").and_then(Value::as_array) {
@@ -4567,18 +4773,24 @@ fn load_history_for_instance(latch_home: &Path, inst: &mut InstanceRuntime) {
 }
 
 fn save_history_for_instance(latch_home: &Path, inst: &InstanceRuntime) {
+    let Some(stem) = safe_instance_file_stem(&inst.config.id) else {
+        return;
+    };
     let dir = latch_home.join("gui-history");
     let _ = fs::create_dir_all(&dir);
     let slice: Vec<&Value> = inst.history.iter().take(MAX_HISTORY_ENTRIES).collect();
     if let Ok(text) = serde_json::to_string_pretty(&json!({ "history": slice })) {
-        let _ = fs::write(dir.join(format!("{}.json", inst.config.id)), text);
+        write_json_atomic(&dir.join(format!("{stem}.json")), &text);
     }
 }
 
 fn load_conversations_for_instance(latch_home: &Path, inst: &mut InstanceRuntime) {
+    let Some(stem) = safe_instance_file_stem(&inst.config.id) else {
+        return;
+    };
     let p = latch_home
         .join("gui-conversations")
-        .join(format!("{}.json", inst.config.id));
+        .join(format!("{stem}.json"));
     if let Ok(raw) = fs::read_to_string(&p) {
         if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
             if let Some(arr) = parsed.get("conversations").and_then(Value::as_array) {
@@ -4593,6 +4805,9 @@ fn load_conversations_for_instance(latch_home: &Path, inst: &mut InstanceRuntime
 }
 
 fn save_conversations_for_instance(latch_home: &Path, inst: &InstanceRuntime) {
+    let Some(stem) = safe_instance_file_stem(&inst.config.id) else {
+        return;
+    };
     let dir = latch_home.join("gui-conversations");
     let _ = fs::create_dir_all(&dir);
     let list: Vec<Value> = inst
@@ -4612,7 +4827,7 @@ fn save_conversations_for_instance(latch_home: &Path, inst: &InstanceRuntime) {
         })
         .collect();
     if let Ok(text) = serde_json::to_string_pretty(&json!({ "conversations": list })) {
-        let _ = fs::write(dir.join(format!("{}.json", inst.config.id)), text);
+        write_json_atomic(&dir.join(format!("{stem}.json")), &text);
     }
 }
 
@@ -4718,7 +4933,22 @@ fn kill_pid_tree(pid: u32) {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = pid;
+        let group_ok = std::process::Command::new("kill")
+            .args(["-TERM", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !group_ok {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 
@@ -4917,6 +5147,89 @@ mod tests {
 
         // 7. Clean shutdown
         mgr.shutdown().await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn enforces_approval_prefix_match_forbidden_roots_and_offline_revert_jail() {
+        let tmp = std::env::temp_dir().join(format!("latch-inst-sec-{}", generate_auth_token()));
+        let home = tmp.join("home");
+        let proj = tmp.join("proj");
+        let outside = tmp.join("outside.txt");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(&outside, "ORIGINAL_OUTSIDE").unwrap();
+
+        let mgr = InstanceManager::new(
+            tokio::runtime::Handle::current(),
+            Some(home.clone()),
+            None,
+            String::new(),
+            None,
+        );
+        let added = mgr
+            .add_instance(&json!({
+                "projectDir": proj.to_string_lossy(),
+                "name": "SecTest",
+                "autoStart": false
+            }))
+            .unwrap();
+        let id = added["id"].as_str().unwrap().to_string();
+
+        // add_instance and add_folder_to_instance reject regular files and forbidden user/drive roots
+        assert!(mgr
+            .add_instance(&json!({
+                "projectDir": outside.to_string_lossy(),
+                "autoStart": false
+            }))
+            .is_err());
+        assert!(mgr
+            .add_folder_to_instance(&id, &outside.to_string_lossy())
+            .is_err());
+        if let Ok(user_home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            assert!(mgr.add_folder_to_instance(&id, &user_home).is_err());
+        }
+
+        // answer_approval rejects forged always_allow_prefix that does not match commandPrefix
+        {
+            let mut st = mgr.inner.state.lock().unwrap();
+            let inst = st.instances.get_mut(&id).unwrap();
+            inst.approvals.push(json!({
+                "id": 99,
+                "action": "Run command",
+                "detail": "npm test",
+                "commandPrefix": "npm test"
+            }));
+        }
+        assert!(mgr.answer_approval(&id, &json!(99), true, "python"));
+        let inst_after = mgr.get_instance(&id).unwrap();
+        assert!(
+            inst_after["allowedCommands"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "forged prefix must not be persisted"
+        );
+
+        // Offline revert_single_step rejects snapshots targeting files outside active folders
+        let snap_dir = home.join("gui-snapshots").join("conv-sec");
+        fs::create_dir_all(&snap_dir).unwrap();
+        fs::write(
+            snap_dir.join("step-1.json"),
+            json!({
+                "stepId": "step-1",
+                "absPath": outside.to_string_lossy(),
+                "op": "modify",
+                "existedBefore": true,
+                "beforeContent": "TAMPERED"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rev = mgr.revert_single_step(&id, "conv-sec", "step-1").await;
+        assert_eq!(rev["ok"], false);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "ORIGINAL_OUTSIDE");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -5248,6 +5561,123 @@ mod tests {
             assert_eq!(exited_count, MAX_EXITED_COMMANDS);
             assert!(!rt.commands.contains_key("cmd-000"), "oldest exited command should be dropped");
             assert!(rt.commands.contains_key("cmd-064"), "newest exited command should be kept");
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn clear_exited_commands_matches_subfolders_and_blocks_snapshot_resurrection() {
+        let tmp = std::env::temp_dir().join(format!("latch-clear-cmd-{}", generate_auth_token()));
+        let home = tmp.join("home");
+        let proj_a = tmp.join("proj_a");
+        let proj_a_sub = proj_a.join("nested").join("sub");
+        let proj_b = tmp.join("proj_b");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&proj_a_sub).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+
+        let mgr = InstanceManager::new(
+            tokio::runtime::Handle::current(),
+            Some(home.clone()),
+            None,
+            String::new(),
+            None,
+        );
+        let inst = mgr
+            .add_instance(&json!({
+                "projectDir": proj_a.to_string_lossy(),
+                "folders": [proj_a.to_string_lossy(), proj_b.to_string_lossy()],
+                "name": "ClearProj",
+                "autoStart": false
+            }))
+            .unwrap();
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Value>();
+        {
+            let mut st = mgr.inner.state.lock().unwrap();
+            let rt = st.instances.get_mut(&inst_id).unwrap();
+            rt.running = Some(RunningProc {
+                pid: None,
+                control_tx: ctrl_tx,
+            });
+            rt.commands.insert(
+                "cmd-sub".to_string(),
+                json!({
+                    "id": "cmd-sub",
+                    "command": "echo sub",
+                    "cwd": proj_a_sub.to_string_lossy().replace('\\', "/"),
+                    "status": "exited",
+                    "startTime": 10,
+                    "endTime": 20
+                }),
+            );
+            rt.commands.insert(
+                "cmd-b".to_string(),
+                json!({
+                    "id": "cmd-b",
+                    "command": "echo b",
+                    "cwd": proj_b.to_string_lossy(),
+                    "status": "exited",
+                    "startTime": 11,
+                    "endTime": 21
+                }),
+            );
+            rt.commands.insert(
+                "cmd-run".to_string(),
+                json!({
+                    "id": "cmd-run",
+                    "command": "sleep 99",
+                    "cwd": proj_a.to_string_lossy(),
+                    "status": "running",
+                    "startTime": 12,
+                    "endTime": Value::Null
+                }),
+            );
+        }
+
+        let removed = mgr.clear_exited_commands(&inst_id, &proj_a.to_string_lossy());
+        assert_eq!(removed, 1, "should clear exited command in subfolder of proj_a");
+
+        let msg = ctrl_rx.try_recv().expect("should emit clear-jobs control message");
+        assert_eq!(msg["type"], "clear-jobs");
+        assert_eq!(msg["ids"], json!(["cmd-sub"]));
+
+        {
+            let mut st = mgr.inner.state.lock().unwrap();
+            let rt = st.instances.get_mut(&inst_id).unwrap();
+            assert!(!rt.commands.contains_key("cmd-sub"));
+            assert!(rt.commands.contains_key("cmd-b"));
+            assert!(rt.commands.contains_key("cmd-run"));
+
+            // Stale snapshot after sleep/wake must not resurrect cleared cmd-sub,
+            // while still admitting brand-new cmd-new.
+            apply_snapshot(
+                rt,
+                &json!({
+                    "commands": [
+                        { "id": "cmd-sub", "status": "exited", "cwd": proj_a_sub.to_string_lossy() },
+                        { "id": "cmd-new", "status": "exited", "cwd": proj_a.to_string_lossy() },
+                        { "id": "cmd-run", "status": "running", "cwd": proj_a.to_string_lossy() }
+                    ]
+                }),
+            );
+            assert!(!rt.commands.contains_key("cmd-sub"), "cleared command must not reappear on snapshot");
+            assert!(rt.commands.contains_key("cmd-new"), "new command should still appear from snapshot");
+            assert!(rt.commands.contains_key("cmd-run"));
+
+            // Clearing cleared_command_ids on restart allows ID reuse cleanly.
+            rt.cleared_command_ids.clear();
+            apply_snapshot(
+                rt,
+                &json!({
+                    "commands": [
+                        { "id": "cmd-sub", "status": "running", "cwd": proj_a.to_string_lossy() }
+                    ]
+                }),
+            );
+            assert!(rt.commands.contains_key("cmd-sub"));
         }
 
         let _ = fs::remove_dir_all(&tmp);

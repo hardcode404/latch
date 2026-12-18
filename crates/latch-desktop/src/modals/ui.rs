@@ -1,5 +1,4 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::Icon;
 use gpui_kit::{
     deferred, div, prelude::FluentBuilder as _, px, App, ClickEvent, Div, ElementId, FontWeight,
@@ -153,6 +152,7 @@ pub fn form_checkbox_row(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .w_full()
         .flex()
         .items_start()
         .gap(px(8.0))
@@ -182,7 +182,13 @@ pub fn form_checkbox_row(
                     c.child(Icon::new(IconName::Check).size(icon_size_for_font(10.0)))
                 }),
         )
-        .child(div().flex_1().child(label.into()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .child(label.into()),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -260,21 +266,30 @@ pub fn modal_select_dropdown(
                 })
                 .collect();
 
-            let mut menu = div()
+            // Keep position/inset/chrome on the outer shell so `deferred` preserves floating
+            // placement instead of `overflow_y_scrollbar()` wrapping and stripping `absolute`.
+            let menu_list = div()
                 .id(pop_id_el)
+                .w_full()
+                .max_h(px(236.0))
+                .overflow_y_scroll()
+                .p(px(5.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .children(items);
+
+            let mut menu_shell = div()
                 .absolute()
                 .left_0()
                 .right_0()
                 .max_h(px(240.0))
-                .p(px(5.0))
                 .rounded(px(9.0))
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border_strong)
                 .shadow_lg()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
+                .overflow_hidden()
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
@@ -285,14 +300,14 @@ pub fn modal_select_dropdown(
                 .on_scroll(|_, _, cx| {
                     cx.stop_propagation();
                 })
-                .children(items);
+                .child(menu_list);
 
-            menu = if open_upward {
-                menu.bottom(px(40.0))
+            menu_shell = if open_upward {
+                menu_shell.bottom(px(40.0))
             } else {
-                menu.top(px(40.0))
+                menu_shell.top(px(40.0))
             };
-            this.child(deferred(menu.overflow_y_scrollbar()).with_priority(30))
+            this.child(deferred(menu_shell).with_priority(30))
         })
 }
 
