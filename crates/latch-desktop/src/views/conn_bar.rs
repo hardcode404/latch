@@ -327,6 +327,7 @@ pub fn render_conn_bar(
 
     let is_tailscale = inst.tunnel_provider.eq_ignore_ascii_case("tailscale");
     let is_turbo = inst.approval_mode.eq_ignore_ascii_case("turbo");
+    let inst_running = inst.is_running();
     let ui_scale_factor = (snap.settings.ui_scale.clamp(85, 130) as f32) / 100.0;
     let summary_url = if !inst.mcp_url.is_empty() {
         mask_mcp_url(&inst.mcp_url)
@@ -379,6 +380,7 @@ pub fn render_conn_bar(
         .enumerate()
         .map(|(idx, folder)| {
             let is_disabled = sorted.disabled_set.contains(&folder.to_lowercase());
+            let is_inactive = is_disabled || !inst_running;
             let is_primary = inst.project_dir.eq_ignore_ascii_case(folder);
             let is_filtered =
                 !folder_filter.eq_ignore_ascii_case("all") && folder_filter.eq_ignore_ascii_case(folder);
@@ -408,7 +410,7 @@ pub fn render_conn_bar(
                 } else {
                     p.border
                 })
-                .when(is_disabled, |this| this.opacity(0.58))
+                .when(is_inactive, |this| this.opacity(0.58))
                 .cursor_pointer()
                 .hover(move |s| s.border_color(p.border_strong))
                 .flex()
@@ -440,11 +442,11 @@ pub fn render_conn_bar(
                         .w(px(6.0))
                         .h(px(6.0))
                         .rounded(px(999.0))
-                        .when(is_disabled, |this| {
+                        .when(is_inactive, |this| {
                             this.border_1().border_color(p.muted)
                         })
-                        .when(!is_disabled && is_primary, |this| this.bg(p.green))
-                        .when(!is_disabled && !is_primary, |this| this.bg(p.accent)),
+                        .when(!is_inactive && is_primary, |this| this.bg(p.green))
+                        .when(!is_inactive && !is_primary, |this| this.bg(p.accent)),
                 )
                 .child(label)
                 .when(is_disabled, |this| {
@@ -664,13 +666,13 @@ pub fn render_conn_bar(
                                 .h(px(26.0))
                                 .px(px(8.0))
                                 .rounded(px(6.0))
-                                .bg(if is_turbo { p.orange_soft } else { p.surface_2 })
+                                .bg(if is_turbo { p.amber_soft } else { p.surface_2 })
                                 .border_1()
-                                .border_color(if is_turbo { p.orange_border } else { p.border })
+                                .border_color(if is_turbo { p.amber_border } else { p.border })
                                 .cursor_pointer()
                                 .hover(move |s| {
                                     s.border_color(if is_turbo {
-                                        p.orange
+                                        p.amber
                                     } else {
                                         p.border_strong
                                     })
@@ -684,7 +686,7 @@ pub fn render_conn_bar(
                                 } else {
                                     FontWeight::NORMAL
                                 })
-                                .text_color(if is_turbo { p.orange } else { p.text_2 })
+                                .text_color(if is_turbo { p.amber } else { p.text_2 })
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     store_ap_badge.update(cx, |s, cx| {
@@ -963,16 +965,16 @@ pub fn render_conn_bar(
                                             .h(px(30.0))
                                             .px(px(10.0))
                                             .rounded(px(7.0))
-                                            .bg(if is_turbo { p.orange_soft } else { p.input_bg })
+                                            .bg(if is_turbo { p.amber_soft } else { p.input_bg })
                                             .border_1()
                                             .border_color(if approval_menu_open {
                                                 if is_turbo {
-                                                    p.orange
+                                                    p.amber
                                                 } else {
                                                     p.selected_border
                                                 }
                                             } else if is_turbo {
-                                                p.orange_border
+                                                p.amber_border
                                             } else {
                                                 p.border_strong
                                             })
@@ -986,7 +988,7 @@ pub fn render_conn_bar(
                                             } else {
                                                 FontWeight::NORMAL
                                             })
-                                            .text_color(if is_turbo { p.orange } else { p.text })
+                                            .text_color(if is_turbo { p.amber } else { p.text })
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation();
                                             })

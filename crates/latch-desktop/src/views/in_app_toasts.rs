@@ -36,7 +36,9 @@ pub fn render_folder_context_menu(
 
     let sorted = inst.sorted_folders();
     let lower = folder.to_lowercase();
+    let inst_running = inst.is_running();
     let is_disabled = sorted.disabled_set.contains(&lower);
+    let is_inactive = is_disabled || !inst_running;
     let is_primary = inst.project_dir.to_lowercase() == lower;
     let can_disable = is_disabled || sorted.active.len() > 1;
     let can_remove = sorted.ordered.len() > 1;
@@ -139,10 +141,16 @@ pub fn render_folder_context_menu(
                             .px(px(6.0))
                             .py(px(1.0))
                             .rounded(px(999.0))
-                            .bg(if is_disabled { p.surface_2 } else { p.green_soft })
+                            .bg(if is_inactive { p.surface_2 } else { p.green_soft })
                             .text_size(gpui_kit::Rems(10.0 / 16.0))
-                            .text_color(if is_disabled { p.muted } else { p.green })
-                            .child(if is_disabled { "Disabled" } else { "Active" }),
+                            .text_color(if is_inactive { p.muted } else { p.green })
+                            .child(if is_disabled {
+                                "Disabled"
+                            } else if !inst_running {
+                                "Inactive"
+                            } else {
+                                "Active"
+                            }),
                     ),
             )
             .child(dropdown_item(

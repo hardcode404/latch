@@ -39,8 +39,13 @@ pub fn render_workspace_header(
             .collect::<Vec<_>>()
             .join(", ");
         let plural = if sorted.active.len() == 1 { "" } else { "s" };
+        let state_word = if inst.is_running() {
+            "active"
+        } else {
+            "inactive"
+        };
         format!(
-            "{} active folder{plural}{disabled_part} · {names}",
+            "{} {state_word} folder{plural}{disabled_part} · {names}",
             sorted.active.len()
         )
     } else {

@@ -80,6 +80,7 @@ fn render_instance_card(
 ) -> impl IntoElement {
     let inst_id = inst.id.clone();
     let inst_name = inst.name.clone();
+    let inst_running = inst.is_running();
     let dot = inst.dot_state();
     let sorted = inst.sorted_folders();
     let total_convs = inst.count_conversations_for_folder("");
@@ -157,6 +158,7 @@ fn render_instance_card(
         let mut rendered_divider = false;
         for (idx, folder) in sorted.ordered.iter().enumerate() {
             let is_disabled = sorted.disabled_set.contains(&folder.to_lowercase());
+            let is_inactive = is_disabled || !inst_running;
             let is_primary = inst.project_dir.eq_ignore_ascii_case(folder);
             if show_disabled_divider && is_disabled && !rendered_divider {
                 rendered_divider = true;
@@ -206,7 +208,7 @@ fn render_instance_card(
                         gpui_kit::rgba(0x00000000).into()
                     })
                     .when(is_filtered, |this| this.bg(p.selected_bg))
-                    .when(is_disabled, |this| this.opacity(0.58))
+                    .when(is_inactive, |this| this.opacity(0.58))
                     .hover(move |s| {
                         s.bg(if is_filtered {
                             p.selected_bg
@@ -254,11 +256,11 @@ fn render_instance_card(
                                     .h(px(6.0))
                                     .rounded(px(999.0))
                                     .flex_shrink_0()
-                                    .when(is_disabled, |this| {
+                                    .when(is_inactive, |this| {
                                         this.border_1().border_color(p.muted)
                                     })
-                                    .when(!is_disabled && is_primary, |this| this.bg(p.green))
-                                    .when(!is_disabled && !is_primary, |this| this.bg(p.accent)),
+                                    .when(!is_inactive && is_primary, |this| this.bg(p.green))
+                                    .when(!is_inactive && !is_primary, |this| this.bg(p.accent)),
                             )
                             .child(Icon::new(IconName::Folder).size(icon_size_for_font(12.0)))
                             .child(

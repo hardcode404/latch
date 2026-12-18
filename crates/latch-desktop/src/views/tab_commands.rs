@@ -211,16 +211,16 @@ pub fn render_commands_tab(
                         .px(px(10.0))
                         .py(px(4.0))
                         .rounded(px(999.0))
-                        .bg(if is_turbo { p.orange_soft } else { p.surface_2 })
+                        .bg(if is_turbo { p.amber_soft } else { p.surface_2 })
                         .border_1()
-                        .border_color(if is_turbo { p.orange_border } else { p.border })
+                        .border_color(if is_turbo { p.amber_border } else { p.border })
                         .text_size(gpui_kit::Rems(11.5 / 16.0))
                         .font_weight(if is_turbo {
                             FontWeight::SEMIBOLD
                         } else {
                             FontWeight::NORMAL
                         })
-                        .text_color(if is_turbo { p.orange } else { p.text_2 })
+                        .text_color(if is_turbo { p.amber } else { p.text_2 })
                         .child(format!("Approval Mode: {}", approval_label(&inst.approval_mode)))
                 })
                 .into_any_element()
