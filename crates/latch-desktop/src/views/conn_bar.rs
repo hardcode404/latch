@@ -1061,6 +1061,14 @@ pub fn render_conn_bar(
                                                             move |_, _, cx| {
                                                                 store_c.update(cx, |s, cx| {
                                                                     s.open_popup = None;
+                                                                    if let Some(inst) = s
+                                                                        .instances
+                                                                        .iter_mut()
+                                                                        .find(|i| i.id == iid)
+                                                                    {
+                                                                        inst.approval_mode =
+                                                                            val.to_string();
+                                                                    }
                                                                     cx.notify();
                                                                 });
                                                                 CoreBridge::global(cx)
@@ -1214,6 +1222,14 @@ pub fn render_conn_bar(
                                                             move |_, _, cx| {
                                                                 store_c.update(cx, |s, cx| {
                                                                     s.open_popup = None;
+                                                                    if let Some(inst) = s
+                                                                        .instances
+                                                                        .iter_mut()
+                                                                        .find(|i| i.id == iid)
+                                                                    {
+                                                                        inst.tunnel_provider =
+                                                                            val.to_string();
+                                                                    }
                                                                     cx.notify();
                                                                 });
                                                                 CoreBridge::global(cx)

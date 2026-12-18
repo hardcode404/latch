@@ -132,7 +132,7 @@ fn render_instance_card(
                 .justify_between()
                 .text_size(gpui_kit::Rems(12.0 / 16.0))
                 .text_color(if all_active { p.text } else { p.text_2 })
-                .on_click(move |_, _, cx| {
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     cx.stop_propagation();
                     store_all.update(cx, |s, cx| s.select_folder_filter("all".to_string(), cx));
                     CoreBridge::global(cx).clone().refresh_intel_for_current(cx);
@@ -235,7 +235,7 @@ fn render_instance_card(
                             cx.notify();
                         });
                     })
-                    .on_click(move |_, _, cx| {
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         cx.stop_propagation();
                         store_pick.update(cx, |s, cx| {
                             s.select_folder_filter(folder_pick.clone(), cx);
@@ -306,6 +306,9 @@ fn render_instance_card(
                                     .justify_center()
                                     .text_color(p.muted)
                                     .hover(move |s| s.bg(p.surface_2).text_color(p.text))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
                                         CoreBridge::global(cx).clone().invoke(

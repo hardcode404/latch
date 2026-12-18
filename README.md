@@ -44,7 +44,8 @@
 
 Latch is a standalone desktop MCP workspace manager built 100% natively in **Rust** with **GPUI** (`gpui-kit`) and pure-Rust audio synthesis (`rodio`) — zero WebView2 / WebKitGTK / WKWebView runtime dependencies, shipping as a single ~31 MB portable binary with hardened security defaults, multi-folder workspace isolation, persistent living conversations, encrypted tunnels, and LAN mobile control.
 
-- **Single-Process Native GPU UI:** Renders directly on DirectX 11 / Metal / Vulkan with no `msedgewebview2.exe` multi-process tree (~70.6 MB single-process release working set during `--smoke-test`, ~720 ms cold start, and instant tray/toast wake with zero browser-engine RAM spikes).
+- **Ultra-Lean Native GPU UI & Tray Unloading:** Renders directly on DirectX 11 / Metal / Vulkan with no `msedgewebview2.exe` multi-process tree. Minimizing to the system tray unloads the GPUI window and frees its GPU swapchain/atlases (recreating cleanly on tray click or toast focus), keeping real-world Windows Task Manager usage around **~16 MB idle in tray** and **~30 MB active/maximized** with a live MCP server (~70.2 MB peak working set during `--smoke-test`, ~721 ms cold start).
+- **On-Demand External MCP Spawning:** External proxy-mode and idle stdio/HTTP MCP connectors stay dormant (0 MB idle child-process overhead) until actually inspected or invoked, and disconnect immediately when disabled.
 
 > **Platform Testing Note:** Only the **Windows** version has been tested end-to-end, as the creator mainly uses Windows. macOS and Linux binaries are built via GitHub Actions CI when available and are provided untested/as-is — community testing, bug reports, and PRs for macOS and Linux are welcome.
 

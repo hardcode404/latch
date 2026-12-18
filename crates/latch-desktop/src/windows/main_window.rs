@@ -155,7 +155,8 @@ impl MainWindowView {
         })
         .detach();
 
-        // Intercept window close button / Alt+F4 to hide to system tray when enabled,
+        // Intercept window close button / Alt+F4 to unload to system tray when enabled
+        // (releasing GPU swapchain/atlas RAM while keeping AppStore & MCP servers alive),
         // or perform a full clean exit otherwise.
         let store_close = store.clone();
         window.on_window_should_close(cx, move |window, cx| {
@@ -165,13 +166,7 @@ impl MainWindowView {
             }
             let minimize_to_tray = store_close.read(cx).settings.minimize_to_tray;
             if minimize_to_tray && bridge.has_tray() {
-                #[cfg(target_os = "windows")]
-                if let Some(hwnd) = crate::theme::raw_hwnd(window) {
-                    crate::win32_overlay::hide_toast_window(hwnd);
-                    crate::win32_overlay::trim_process_working_set();
-                }
-                #[cfg(not(target_os = "windows"))]
-                window.minimize_window();
+                bridge.hide_main_window_to_tray(window, cx);
                 return false;
             }
             bridge.request_app_quit(cx);
@@ -460,13 +455,7 @@ impl Render for MainWindowView {
                 let bridge = CoreBridge::global(cx).clone();
                 let minimize_to_tray = store_close.read(cx).settings.minimize_to_tray;
                 if minimize_to_tray && bridge.has_tray() && !bridge.is_quitting() {
-                    #[cfg(target_os = "windows")]
-                    if let Some(hwnd) = crate::theme::raw_hwnd(window) {
-                        crate::win32_overlay::hide_toast_window(hwnd);
-                        crate::win32_overlay::trim_process_working_set();
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    window.minimize_window();
+                    bridge.hide_main_window_to_tray(window, cx);
                 } else {
                     bridge.request_app_quit(cx);
                 }

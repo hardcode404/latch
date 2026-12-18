@@ -4720,8 +4720,9 @@ pub fn handle_control_message(state: &SharedState, msg: &Value) {
                 .cloned()
                 .unwrap_or_else(|| json!([]));
             tokio::spawn(async move {
+                // Reconfigure lazily: closes removed/disabled servers immediately without
+                // eagerly spawning proxy or idle servers until they are actually used.
                 hub.configure(&list).await;
-                hub.warmup().await;
             });
         }
         "reset-external-mcp-auth" => {

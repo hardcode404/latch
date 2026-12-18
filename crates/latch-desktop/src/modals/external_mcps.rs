@@ -428,13 +428,64 @@ pub fn render_external_mcps_modal(
                         .child("No external MCPs or local LLMs configured yet. Pick a Quick Add preset above to connect one.")
                         .into_any_element()
                 } else {
+                    let mut ordered_indices: Vec<usize> = (0..items.len()).collect();
+                    ordered_indices.sort_by_key(|&i| {
+                        let enabled = items[i]
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        !enabled
+                    });
+                    let enabled_count = ordered_indices
+                        .iter()
+                        .filter(|&&i| {
+                            items[i]
+                                .get("enabled")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true)
+                        })
+                        .count();
+                    let disabled_count = ordered_indices.len().saturating_sub(enabled_count);
+                    let show_disabled_divider = enabled_count > 0 && disabled_count > 0;
+                    let mut rows: Vec<gpui_kit::AnyElement> = Vec::new();
+                    let mut rendered_divider = false;
+                    for idx in ordered_indices {
+                        let is_enabled = items[idx]
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        if show_disabled_divider && !is_enabled && !rendered_divider {
+                            rendered_divider = true;
+                            rows.push(
+                                div()
+                                    .pt(px(6.0))
+                                    .pb(px(2.0))
+                                    .px(px(4.0))
+                                    .text_size(gpui_kit::Rems(10.5 / 16.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.muted)
+                                    .child(format!("Disabled ({disabled_count})"))
+                                    .into_any_element(),
+                            );
+                        }
+                        rows.push(
+                            render_ext_card(
+                                idx,
+                                &items[idx],
+                                &items,
+                                &em.oauth_statuses,
+                                host,
+                                store,
+                                p,
+                            )
+                            .into_any_element(),
+                        );
+                    }
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
-                        .children(items.iter().enumerate().map(|(idx, item)| {
-                            render_ext_card(idx, item, &items, &em.oauth_statuses, host, store, p)
-                        }))
+                        .children(rows)
                         .into_any_element()
                 })
                 .when(editor_open, |this| {

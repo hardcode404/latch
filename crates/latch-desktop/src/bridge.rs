@@ -1,7 +1,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gpui_kit::{AnyWindowHandle, App, Entity, Global};
+use gpui_kit::component::TitleBar;
+use gpui_kit::{px, size, AnyWindowHandle, App, AppContext, Bounds, Entity, Global, Window, WindowBounds, WindowOptions};
 use latch_core::{
     AssetResolver, CoreEvent, CoreState, DispatchOutcome, NotifierHandle, NotifierUiCommand,
 };
@@ -20,6 +21,7 @@ use crate::state::{
 use crate::windows::toast_window::ToastOverlayState;
 
 static NEXT_INVOKE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_INTEL_FETCH_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Events pumped from Tokio / OS threads into the GPUI main loop.
 #[derive(Debug)]
@@ -47,7 +49,9 @@ pub struct CoreBridge {
     pub audio: AudioEngine,
     pub has_tray_flag: Arc<AtomicBool>,
     pub quitting_flag: Arc<AtomicBool>,
+    pub main_window_opening: Arc<AtomicBool>,
     pub main_window: Arc<Mutex<Option<AnyWindowHandle>>>,
+    pub saved_main_bounds: Arc<Mutex<Option<WindowBounds>>>,
     pub toast_window: Arc<Mutex<Option<AnyWindowHandle>>>,
 }
 
@@ -78,6 +82,121 @@ impl CoreBridge {
 
     pub fn get_main_window(&self) -> Option<AnyWindowHandle> {
         self.main_window.lock().ok().and_then(|g| *g)
+    }
+
+    pub fn clear_main_window(&self) {
+        if let Ok(mut guard) = self.main_window.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn save_main_window_bounds(&self, bounds: WindowBounds) {
+        if let Ok(mut guard) = self.saved_main_bounds.lock() {
+            *guard = Some(bounds);
+        }
+    }
+
+    /// Unload and destroy the GPUI main window when minimizing to system tray so its
+    /// DirectX 11 swapchain, depth stencil, and texture atlases are freed while idle.
+    /// `AppStore` stays alive in memory and `show_main_window` recreates the window on demand.
+    pub fn hide_main_window_to_tray(&self, window: &mut Window, cx: &mut App) {
+        self.save_main_window_bounds(window.window_bounds());
+        self.clear_main_window();
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = crate::theme::raw_hwnd(window) {
+            crate::win32_overlay::hide_toast_window(hwnd);
+        }
+        window.remove_window();
+        #[cfg(target_os = "windows")]
+        {
+            crate::win32_overlay::trim_process_working_set();
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(220))
+                    .await;
+                crate::win32_overlay::trim_process_working_set();
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = cx;
+    }
+
+    /// Open the main GPUI dashboard window (recreating it from persistent `AppStore` if it was
+    /// previously unloaded to the system tray).
+    pub fn open_main_window(&self, show: bool, cx: &mut App) {
+        if let Some(handle) = self.get_main_window() {
+            if show {
+                let ok = handle
+                    .update(cx, |_, window, cx| {
+                        #[cfg(target_os = "windows")]
+                        if let Some(hwnd) = crate::theme::raw_hwnd(window) {
+                            crate::win32_overlay::bring_window_to_front(hwnd);
+                        }
+                        window.activate_window();
+                        cx.activate(true);
+                    })
+                    .is_ok();
+                if ok {
+                    return;
+                }
+                self.clear_main_window();
+            } else {
+                return;
+            }
+        }
+
+        if self.main_window_opening.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        let saved_bounds = self.saved_main_bounds.lock().ok().and_then(|g| *g);
+        let window_bounds = saved_bounds.unwrap_or_else(|| {
+            let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
+            WindowBounds::Windowed(bounds)
+        });
+        let options = WindowOptions {
+            window_bounds: Some(window_bounds),
+            window_min_size: Some(size(px(900.0), px(620.0))),
+            show,
+            ..TitleBar::window_options()
+        };
+
+        let (ui_scale, theme_setting) = {
+            let s = self.store.read(cx);
+            (s.settings.ui_scale, s.settings.theme.clone())
+        };
+        let store_for_win = self.store.clone();
+        let bridge_for_win = self.clone();
+
+        let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
+            crate::theme::apply_latch_theme(&theme_setting, Some(window), cx);
+            crate::theme::apply_ui_scale(ui_scale, window, cx);
+            cx.new(|cx| crate::windows::main_window::MainWindowView::new(store_for_win, window, cx))
+        });
+
+        cx.spawn(async move |cx| {
+            let res = open_task.await;
+            bridge_for_win
+                .main_window_opening
+                .store(false, Ordering::SeqCst);
+            if let Ok((handle, _)) = res {
+                bridge_for_win.set_main_window(handle);
+                if show {
+                    cx.update(|cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            #[cfg(target_os = "windows")]
+                            if let Some(hwnd) = crate::theme::raw_hwnd(window) {
+                                crate::win32_overlay::bring_window_to_front(hwnd);
+                            }
+                            window.activate_window();
+                            cx.activate(true);
+                        });
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn set_toast_window(&self, handle: AnyWindowHandle) {
@@ -131,20 +250,9 @@ impl CoreBridge {
         .detach();
     }
 
-    /// Raise and focus the main GPUI window (restoring from tray hide if needed).
+    /// Raise and focus the main GPUI window (recreating it from `AppStore` if unloaded to tray).
     pub fn show_main_window(&self, cx: &mut App) {
-        if let Some(handle) = self.get_main_window() {
-            let _ = handle.update(cx, |_, window, cx| {
-                #[cfg(target_os = "windows")]
-                if let Some(hwnd) = crate::theme::raw_hwnd(window) {
-                    crate::win32_overlay::bring_window_to_front(hwnd);
-                }
-                window.activate_window();
-                cx.activate(true);
-            });
-        } else {
-            cx.activate(true);
-        }
+        self.open_main_window(true, cx);
     }
 
     /// Dispatch any existing `CoreState` channel asynchronously on Tokio and deliver the
@@ -198,6 +306,8 @@ impl CoreBridge {
     }
 
     /// Refresh workspace intel (git status, rules, skills) for the currently selected instance/filter.
+    /// Uses a monotonic generation guard so slower background scans from an earlier click can never
+    /// overwrite a newer folder or "All Folders" selection.
     pub fn refresh_intel_for_current(&self, cx: &mut App) {
         let arg = {
             let snap = self.store.read(cx);
@@ -205,19 +315,23 @@ impl CoreBridge {
                 return;
             };
             if snap.folder_filter.eq_ignore_ascii_case("all") {
-                Value::Array(
-                    inst.sorted_folders()
-                        .ordered
-                        .into_iter()
-                        .map(Value::String)
-                        .collect(),
-                )
+                let sorted = inst.sorted_folders();
+                let list = if !sorted.active.is_empty() {
+                    sorted.active
+                } else {
+                    sorted.ordered
+                };
+                Value::Array(list.into_iter().map(Value::String).collect())
             } else {
                 Value::String(snap.viewed_folder_path(inst))
             }
         };
+        let gen = NEXT_INTEL_FETCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
         let store = self.store.clone();
         self.invoke("latch:get-workspace-intel", vec![arg], cx, move |outcome, cx| {
+            if NEXT_INTEL_FETCH_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
             if let Some(val) = outcome.response.result {
                 if let Ok(parsed) = serde_json::from_value::<WorkspaceIntel>(val) {
                     store.update(cx, |s, cx| {

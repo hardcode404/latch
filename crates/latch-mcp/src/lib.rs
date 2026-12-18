@@ -154,15 +154,12 @@ pub fn run_mcp_server_cli(args: &[String]) -> i32 {
     };
 
     rt.block_on(async move {
-        // Hydrate initial external MCPs from LATCH_EXTERNAL_MCPS if configured.
+        // Hydrate initial external MCP configs lazily (no eager child-process spawn on boot;
+        // direct-mode servers connect on first tools/list and proxy-mode servers connect on demand).
         if let Ok(raw_ext) = std::env::var("LATCH_EXTERNAL_MCPS") {
             if let Ok(parsed) = serde_json::from_str::<Value>(&raw_ext) {
                 let hub = shared.lock().unwrap().mcp_hub.clone();
                 hub.configure(&parsed).await;
-                let hub_warm = hub.clone();
-                tokio::spawn(async move {
-                    hub_warm.warmup().await;
-                });
             }
         }
 

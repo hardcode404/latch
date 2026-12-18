@@ -18,10 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::TitleBar;
-use gpui_kit::{px, size, AppContext, Bounds, WindowBounds, WindowOptions};
+use gpui_kit::{AppContext, QuitMode};
 use latch_core::{
-    discover_source_extension_dir, sync_chrome_extension, AssetResolver, CoreState,
+    discover_source_extension_dir, sync_chrome_extension, AssetResolver, CoreEvent, CoreState,
     InstanceManager, LanControlHandle, NotifierHandle, NotifierUiCommand, NotifyRequest,
     DEFAULT_NOTIFIER_PORT,
 };
@@ -31,9 +30,9 @@ use crate::assets::{default_brand_icon_data_uri, LatchAssets};
 use crate::audio::AudioEngine;
 use crate::bridge::{BridgeEvent, CoreBridge};
 use crate::state::{ActiveModal, AppStore};
-use crate::theme::{apply_latch_theme, apply_ui_scale};
+use crate::theme::apply_latch_theme;
 use crate::tray::TrayController;
-use crate::windows::main_window::{register_keybindings, MainWindowView};
+use crate::windows::main_window::register_keybindings;
 use crate::windows::toast_window::{
     handle_dismiss_desktop_toast, handle_show_desktop_toast, ToastOverlayState,
 };
@@ -207,6 +206,7 @@ fn main() {
 
     gpui_kit::application()
         .with_assets(assets_source)
+        .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             gpui_kit::init(cx);
             register_keybindings(cx);
@@ -248,7 +248,9 @@ fn main() {
                 audio: audio.clone(),
                 has_tray_flag: Arc::new(AtomicBool::new(has_tray)),
                 quitting_flag: Arc::new(AtomicBool::new(false)),
+                main_window_opening: Arc::new(AtomicBool::new(false)),
                 main_window: Arc::new(Mutex::new(None)),
+                saved_main_bounds: Arc::new(Mutex::new(None)),
                 toast_window: Arc::new(Mutex::new(None)),
             };
             cx.set_global(bridge.clone());
@@ -279,9 +281,53 @@ fn main() {
                 while let Some(ev) = evt_rx.recv().await {
                     cx.update(|cx| match ev {
                         BridgeEvent::Core(core_evt) => {
+                            let need_intel_refresh = match &core_evt {
+                                CoreEvent::InstanceUpdated(val) => {
+                                    let snap = bridge_pump.store.read(cx);
+                                    let sel_id = snap.selected_instance_id.as_deref();
+                                    let upd_id = val.get("id").and_then(|v| v.as_str());
+                                    if sel_id.is_some() && sel_id == upd_id {
+                                        if let Some(prev) = snap.selected_instance() {
+                                            let next_folders: Vec<String> = val
+                                                .get("folders")
+                                                .and_then(|v| v.as_array())
+                                                .map(|a| {
+                                                    a.iter()
+                                                        .filter_map(|x| x.as_str().map(String::from))
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
+                                            let next_disabled: Vec<String> = val
+                                                .get("disabledFolders")
+                                                .and_then(|v| v.as_array())
+                                                .map(|a| {
+                                                    a.iter()
+                                                        .filter_map(|x| x.as_str().map(String::from))
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
+                                            let next_dir = val
+                                                .get("projectDir")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            prev.folders != next_folders
+                                                || prev.disabled_folders != next_disabled
+                                                || !prev.project_dir.eq_ignore_ascii_case(next_dir)
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => false,
+                            };
                             bridge_pump
                                 .store
                                 .update(cx, |s, cx| s.apply_core_event(core_evt, cx));
+                            if need_intel_refresh {
+                                bridge_pump.refresh_intel_for_current(cx);
+                            }
                         }
                         BridgeEvent::Notifier(cmd) => match cmd {
                             NotifierUiCommand::ShowToast(payload) => {
@@ -376,32 +422,16 @@ fn main() {
             })
             .detach();
 
-            let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(900.0), px(620.0))),
-                show: !smoke_test && !start_in_tray,
-                ..TitleBar::window_options()
-            };
-
-            let store_for_win = store.clone();
-            let bridge_for_win = bridge.clone();
-            let ui_scale = initial_settings.ui_scale;
-            let theme_setting = initial_settings.theme.clone();
             let smoke_home_cleanup = smoke_home_dir.clone();
 
-            let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
-                apply_latch_theme(&theme_setting, Some(window), cx);
-                apply_ui_scale(ui_scale, window, cx);
-                cx.new(|cx| MainWindowView::new(store_for_win, window, cx))
-            });
-
-            cx.spawn(async move |_cx| {
-                if let Ok((handle, _)) = open_task.await {
-                    bridge_for_win.set_main_window(handle);
-                }
-            })
-            .detach();
+            // When starting minimized to tray (and not in smoke/audit mode), defer creating the
+            // main GPUI window until the user clicks the tray icon so idle RAM stays minimal.
+            if !start_in_tray || smoke_test || is_audit_mode {
+                bridge.open_main_window(!smoke_test && !start_in_tray, cx);
+            } else {
+                #[cfg(target_os = "windows")]
+                win32_overlay::trim_process_working_set();
+            }
 
             if let Some(out_dir) = capture_audit_dir {
                 let bridge_audit = bridge.clone();

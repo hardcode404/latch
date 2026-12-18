@@ -1406,9 +1406,14 @@ impl McpHubHandle {
         self.refresh_caches(&inner);
     }
 
+    #[allow(dead_code)]
     pub async fn warmup(&self) {
         let mut inner = self.inner.lock().await;
         for (id, entry) in inner.entries.iter_mut() {
+            // Proxy-mode servers stay dormant (0 RAM) until explicitly inspected or invoked.
+            if entry.config.mode == "proxy" {
+                continue;
+            }
             if let Err(e) = entry.client.ensure_connected().await {
                 eprintln!("[MCP-Hub] Failed to connect \"{id}\": {e}");
             }
