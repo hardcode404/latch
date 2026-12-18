@@ -42,7 +42,9 @@
 
 ## Overview
 
-Latch is a standalone desktop MCP workspace manager built in **Rust** with the OS-native WebView (`wry`/`tao`) — shipping as a single ~9.5 MB portable binary with hardened security defaults, multi-folder workspace isolation, persistent living conversations, encrypted tunnels, and LAN mobile control.
+Latch is a standalone desktop MCP workspace manager built 100% natively in **Rust** with **GPUI** (`gpui-kit`) and pure-Rust audio synthesis (`rodio`) — zero WebView2 / WebKitGTK / WKWebView runtime dependencies, shipping as a single ~31 MB portable binary with hardened security defaults, multi-folder workspace isolation, persistent living conversations, encrypted tunnels, and LAN mobile control.
+
+- **Single-Process Native GPU UI:** Renders directly on DirectX 11 / Metal / Vulkan with no `msedgewebview2.exe` multi-process tree (~69.1 MB single-process release working set during `--smoke-test`, ~701 ms cold start, and instant tray/toast wake with zero browser-engine RAM spikes).
 
 > **Platform Testing Note:** Only the **Windows** version has been tested end-to-end, as the creator mainly uses Windows. macOS and Linux binaries are built via GitHub Actions CI when available and are provided untested/as-is — community testing, bug reports, and PRs for macOS and Linux are welcome.
 
@@ -55,7 +57,7 @@ Latch is a standalone desktop MCP workspace manager built in **Rust** with the O
 - **All Folders Chat Scope & Command Hygiene:** Scope conversations to a single folder or **All Folders**, filter command history per folder, clear exited commands in one click, and automatically reconcile stale/dead commands after PC sleep or hibernation.
 - **Multi-Pin Conversations & Live Agent Activity:** Pin one or multiple active conversations so edits, commands, and plan milestones coming from parallel web chats stay attached to the right thread automatically, with a live header indicator while tools are running.
 - **Docked Markdown Preview, Sidebars & Themes:** Click any conversation, checkpoint, rule, or skill to read formatted Markdown, unified file diffs, or plan checklists in the docked right panel. Includes a frameless custom titlebar with quick left/right sidebar toggles (`Ctrl+B` / `Ctrl+\`), instant wake when resuming from the system tray, and neutral charcoal **Night Mode**, **Day Mode**, or **Match System**.
-- **Desktop Toast Notifier & Bundled Chrome Extension:** Built-in always-on-top native toast overlay with Web Audio chimes (`127.0.0.1:3789`) — clicking a toast focuses Latch or jumps straight to the matching browser tab — plus an embedded **Latch Chat Notifier** Chrome extension that syncs automatically to `~/.latch/chrome-extension/` so Gemini, Claude, and ChatGPT approval prompts and finished responses alert you immediately.
+- **Desktop Toast Notifier & Bundled Chrome Extension:** Built-in always-on-top transparent native GPUI toast overlay with pure-Rust PCM chime synthesis (`marimba`, `cadence`, `kalimba`, `ripple`, `bowl` via `rodio`, `127.0.0.1:3789`) — clicking a toast focuses Latch or jumps straight to the matching browser tab — plus an embedded **Latch Chat Notifier** Chrome extension that syncs automatically to `~/.latch/chrome-extension/` so Gemini, Claude, and ChatGPT approval prompts and finished responses alert you immediately.
 
 ### Living Memory, Diffs & Automatic Storage Hygiene
 - **Permanent Living Conversations (`CONV-XXXX`) & Per-Folder Isolation:** Every conversation gets a short Resume ID (e.g., `CONV-E100`) that survives restarts. Multi-folder instances strictly isolate conversations, context meters, commands, and background jobs per folder — even over pooled/stateless HTTP sessions — and report passive `context_budget` telemetry.
@@ -145,7 +147,7 @@ Control Latch from your phone or tablet on your local network without exposing t
 | Mode | Reads | Writes / Edits | Normal Commands | Deletes, Destructive Git, Secret Files | Harmful Commands |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Default** | Allowed | Allowed | Allowed | Asks | Always blocked |
-| **Auto** | Allowed | Allowed | Allowed | Asks, except recoverable `delete_file` and build/cache folders | Always blocked |
+| **Auto** | Allowed | Allowed | Allowed | Asks, except recoverable `delete_file`/`delete_files` and build/cache folders | Always blocked |
 | **Review** | Allowed | Asks | Asks | Asks | Always blocked |
 | **Turbo** | Allowed | Allowed | Allowed | Allowed | Always blocked |
 
@@ -153,7 +155,7 @@ Control Latch from your phone or tablet on your local network without exposing t
 - **Chaining-resistant command policy:** Always-allow prefixes reject shell chaining, pipes, subshells, and redirection; PowerShell backtick and `cmd.exe` caret escapes are normalized; and `secret` / `delete-other` checks are prioritized so allowlists can never bypass secret approval.
 - **Always blocked MCP commands:** Disk formatting, host shutdown/reboot/sleep/hibernate, privilege elevation (`sudo`/`runas`), registry/boot edits, firewall/Defender tampering, piped remote scripts, and encoded shell payloads.
 - **DNS-pinned SSRF protection:** Both `fetch_web_documentation` and OAuth 2.0 discovery/token requests validate `https://` targets, block private/loopback/link-local IPs, pin resolved addresses against DNS rebinding, disable automatic redirects, and enforce streaming response caps.
-- **Locked-down desktop WebView & local servers:** Release builds serve embedded UI assets exclusively, lock WebView2 navigation and IPC to internal `latch://` / `latchtoast://` origins, enforce CSP on the desktop, toast, and LAN mobile UIs, restrict notifier CORS to extension/loopback origins, use Win32 `ShellExecuteW` instead of `cmd.exe /C start`, and bind MCP servers to `127.0.0.1` with constant-time Bearer token auth.
+- **Native desktop shell & locked-down local servers:** The desktop GUI runs natively via GPUI (zero browser engine or JS IPC bridge), release builds serve embedded LAN mobile assets exclusively with strict CSP headers, notifier CORS is restricted to extension/loopback origins, OS launches use Win32 `ShellExecuteW` instead of `cmd.exe /C start`, and MCP servers bind to `127.0.0.1` with constant-time Bearer token auth.
 
 ---
 
@@ -186,9 +188,9 @@ latch/
 ├── crates/
 │   ├── latch-protocol/   # Shared IPC, settings, toast & NDJSON control schemas
 │   ├── latch-core/       # Instance manager, tunnels, LAN server, notifier & storage
-│   ├── latch-mcp/        # Native MCP server, sandbox, policy, CDP browser & External MCP Hub
-│   └── latch-desktop/    # Native tao + wry WebView host, tray & Win32 toast overlay
-├── ui/                   # Embedded dashboard, LAN mobile UI & toast overlay
+│   ├── latch-mcp/        # Native MCP server, batch file tools (read/edit/write/delete_files), policy, CDP browser & External MCP Hub
+│   └── latch-desktop/    # Native GPUI desktop UI, system tray, transparent toast overlay & rodio PCM chime synth
+├── ui/                   # Embedded LAN mobile web UI (mobile.html, md-diff.js)
 ├── chrome-extension/     # Embedded Latch Chat Notifier (MV3)
 ├── images/               # Latch SVG, PNG & multi-resolution ICO brand assets
 └── scripts/              # Windows release packaging & smoke-test script

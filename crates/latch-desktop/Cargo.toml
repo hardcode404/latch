@@ -5,15 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arboard.workspace = true
 base64.workspace = true
+gpui-kit.workspace = true
 image.workspace = true
+raw-window-handle.workspace = true
 rfd.workspace = true
+rodio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tao.workspace = true
 tokio.workspace = true
 tray-icon.workspace = true
-wry.workspace = true
 latch-core = { path = "../latch-core" }
 latch-mcp = { path = "../latch-mcp" }
 latch-protocol = { path = "../latch-protocol" }
@@ -22,7 +24,6 @@ latch-protocol = { path = "../latch-protocol" }
 tray-icon = { version = "0.28", default-features = false, features = ["libappindicator"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-webview2-com = "0.39"
 windows-sys.workspace = true
 
 [target.'cfg(target_os = "windows")'.build-dependencies]

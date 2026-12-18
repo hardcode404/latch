@@ -643,10 +643,14 @@ impl ContextCompactor {
                 | "write_file"
                 | "edit"
                 | "edit_file"
+                | "edit_files"
+                | "edit_multiple_files"
                 | "str_replace_editor"
                 | "write_files"
                 | "write_multiple_files"
                 | "delete_file"
+                | "delete_files"
+                | "delete_multiple_files"
                 | "revert_file"
         ) {
             return;
@@ -656,12 +660,15 @@ impl ContextCompactor {
             return;
         }
         let op = match name {
-            "delete_file" => "deleted",
+            "delete_file" | "delete_files" | "delete_multiple_files" => "deleted",
             "revert_file" => "reverted",
             _ => "written",
         };
         let mut paths = Vec::new();
-        if name == "write_files" || name == "write_multiple_files" {
+        if matches!(
+            name,
+            "write_files" | "write_multiple_files" | "edit_files" | "edit_multiple_files"
+        ) {
             if let Some(arr) = args.get("files").and_then(|v| v.as_array()) {
                 for item in arr {
                     if let Some(p) = item
@@ -672,6 +679,23 @@ impl ContextCompactor {
                         if !p.is_empty() {
                             paths.push(p.to_string());
                         }
+                    }
+                }
+            }
+        } else if matches!(name, "delete_files" | "delete_multiple_files") {
+            let arr_opt = args
+                .get("paths")
+                .or_else(|| args.get("files"))
+                .and_then(|v| v.as_array());
+            if let Some(arr) = arr_opt {
+                for item in arr {
+                    let p = item.as_str().or_else(|| {
+                        item.get("path")
+                            .or_else(|| item.get("file_path"))
+                            .and_then(|v| v.as_str())
+                    });
+                    if let Some(p) = p.filter(|s| !s.is_empty()) {
+                        paths.push(p.to_string());
                     }
                 }
             }

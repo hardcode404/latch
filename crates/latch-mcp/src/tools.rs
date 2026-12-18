@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -211,7 +212,7 @@ pub fn build_tool_definitions(relaxed_tool_hints: bool) -> Vec<Value> {
         }),
         json!({
             "name": "edit_file",
-            "description": "Latch Surgical Editor: Atomically replaces one or more text snippets inside an existing file.",
+            "description": "Latch Surgical Editor: Atomically replaces one or more text snippets inside an existing file. For editing 2+ files, prefer edit_files unless the combined edits exceed ~500 lines (~22 KB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -233,6 +234,42 @@ pub fn build_tool_definitions(relaxed_tool_hints: bool) -> Vec<Value> {
                     }
                 },
                 "required": ["path"]
+            },
+            "annotations": sw
+        }),
+        json!({
+            "name": "edit_files",
+            "description": "Latch Batch Surgical Editor: Atomically applies text replacements across multiple existing files in a single batch request (all-or-nothing rollback on failure). Prefer this over repeated edit_file calls when editing 2+ files; keep total edits under ~500 lines (~22 KB) per batch.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "files": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "target": { "type": "string" },
+                                "replacement": { "type": "string" },
+                                "replace_all": { "type": "boolean" },
+                                "edits": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "target": { "type": "string" },
+                                            "replacement": { "type": "string" },
+                                            "replace_all": { "type": "boolean" }
+                                        },
+                                        "required": ["target", "replacement"]
+                                    }
+                                }
+                            },
+                            "required": ["path"]
+                        }
+                    }
+                },
+                "required": ["files"]
             },
             "annotations": sw
         }),
@@ -388,7 +425,7 @@ pub fn build_tool_definitions(relaxed_tool_hints: bool) -> Vec<Value> {
         }),
         json!({
             "name": "read_files",
-            "description": "Reads multiple files in a single batch request.",
+            "description": "Reads multiple files in a single batch request. Prefer this over repeated read_file calls when inspecting 2+ files.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "paths": { "type": "array", "items": { "type": "string" } } },
@@ -398,7 +435,7 @@ pub fn build_tool_definitions(relaxed_tool_hints: bool) -> Vec<Value> {
         }),
         json!({
             "name": "write_files",
-            "description": "Creates or updates multiple files in a single batch request.",
+            "description": "Creates or updates multiple files in a single batch request. Prefer this over repeated write_file calls when writing 2+ files; keep total content under ~1,000 lines (~45 KB) per batch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -471,7 +508,7 @@ pub fn build_tool_definitions(relaxed_tool_hints: bool) -> Vec<Value> {
         }),
         json!({
             "name": "delete_file",
-            "description": "Latch Delete: Deletes a file (or a folder with recursive: true) inside the project.",
+            "description": "Latch Delete: Deletes a file (or a folder with recursive: true) inside the project. For deleting 2+ paths, prefer delete_files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -479,6 +516,23 @@ pub fn build_tool_definitions(relaxed_tool_hints: bool) -> Vec<Value> {
                     "recursive": { "type": "boolean", "default": false }
                 },
                 "required": ["path"]
+            },
+            "annotations": del
+        }),
+        json!({
+            "name": "delete_files",
+            "description": "Latch Batch Delete: Deletes multiple files (or folders with recursive: true) inside the project in a single request. Prefer this over repeated delete_file calls when deleting 2+ paths.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "List of file or folder paths to delete."
+                    },
+                    "recursive": { "type": "boolean", "default": false }
+                },
+                "required": ["paths"]
             },
             "annotations": del
         }),
@@ -573,7 +627,7 @@ pub fn get_harness_instructions(state: &SharedState, session_id: &str) -> String
         ApprovalMode::Turbo => "Actions run without asking (harmful commands are still blocked).",
         ApprovalMode::Review => "The user approves every change (writes, edits, commands, deletes) on their machine; batching writes/edits is critical to avoid approval fatigue.",
         ApprovalMode::Default => "Deletes, destructive git commands, secret files and new project folders wait for the user to approve them on their machine.",
-        ApprovalMode::Auto => "Latch asks the user only for actions it cannot undo (shell deletes of source files, destructive git, secret files, new folders). delete_file and deleting build/cache folders run without asking.",
+        ApprovalMode::Auto => "Latch asks the user only for actions it cannot undo (shell deletes of source files, destructive git, secret files, new folders). delete_file/delete_files and deleting build/cache folders run without asking.",
     };
     let ckpt_sec = if st.auto_checkpoint_sec > 0 {
         st.auto_checkpoint_sec
@@ -640,7 +694,7 @@ pub fn get_harness_instructions(state: &SharedState, session_id: &str) -> String
          {workspaces_block}{ext_line}\n\n\
          RULES:\n\
          1. Prefer Native Tools Over Shell: Always use read_file, read_files, search_files, and list_directory instead of shell cat/dir/rg.\n\
-         2. Batch Edits & Writes Safely: Combine multi-file writes into write_files and multi-hunk edits into edit_file (edits array). Use delete_file instead of shell rm/del.\n\
+         2. Always Prefer Multi-File Batch Tools: Whenever operating on 2+ files, ALWAYS prefer read_files, edit_files, write_files, and delete_files (and edit_file's edits array for multiple hunks in one file) over repeated single-file calls, and use delete_file/delete_files instead of shell rm/del. Size limits: keep a single write_files batch under ~1,000 lines (~45 KB) and a single edit_files batch under ~500 lines (~22 KB) of total content/replacement text to prevent JSON truncation and costly retries—if larger, split into smaller batches or use single-file write_file/edit_file for the oversized file.\n\
          3. Prevent Hangs: Keep every tool call under {ckpt_sec} seconds. Never start watch/dev servers with execute_command; use manage_background_job.\n\
          4. Verify After Edits: Run check_diagnostics and git_diff.\n\
          5. Approvals: Current approval mode is \"{}\". {mode_desc}\n\
@@ -1356,6 +1410,233 @@ pub async fn handle_tool_call(
             Ok(ToolOutput::Text(format!(
                 "The file {file_path} has been updated ({n} edit{} applied; snapshot saved for revert_file).",
                 if n > 1 { "s" } else { "" }
+            )))
+        }
+
+        "edit_files" | "edit_multiple_files" => {
+            let files = args
+                .get("files")
+                .and_then(|v| v.as_array())
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| {
+                    "files parameter must be a non-empty array of objects with { path, edits | target/replacement }."
+                        .to_string()
+                })?;
+
+            struct PlannedFileEdit {
+                display_path: String,
+                resolved: PathBuf,
+                before: String,
+                after: String,
+                edit_count: usize,
+            }
+
+            let (planned, active, root_for_rel) = {
+                let st = state.lock().unwrap();
+                if st.is_read_only {
+                    return Err("Server running in read-only mode.".to_string());
+                }
+                let session_root = st.get_session_root_dir(sid);
+                let active = st.get_active_folders_list(sid);
+
+                let mut planned: Vec<PlannedFileEdit> = Vec::with_capacity(files.len());
+                let mut by_key: HashMap<String, usize> = HashMap::new();
+
+                for (file_idx, item) in files.iter().enumerate() {
+                    let fp = item
+                        .get("path")
+                        .or_else(|| item.get("file_path"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            format!("files[{file_idx}] is missing a path. Nothing was written.")
+                        })?;
+                    let resolved = validate_and_resolve(
+                        fp,
+                        &session_root,
+                        &active,
+                        ResolveOptions {
+                            allow_non_existent: false,
+                            strict_multi_folder_write: false,
+                            allow_env: st.allow_env_files,
+                        },
+                    )
+                    .map_err(|e| format!("files[{file_idx}] \"{fp}\": {e} Nothing was written."))?;
+                    assert_writable(&resolved, &active)
+                        .map_err(|e| format!("files[{file_idx}] \"{fp}\": {e} Nothing was written."))?;
+                    if is_binary_file(&resolved) {
+                        return Err(format!(
+                            "files[{file_idx}] \"{fp}\": Cannot edit binary file. Nothing was written."
+                        ));
+                    }
+
+                    let edit_items: Vec<(String, String, bool)> = if let Some(arr) = item
+                        .get("edits")
+                        .and_then(|v| v.as_array())
+                        .filter(|a| !a.is_empty())
+                    {
+                        let mut list = Vec::with_capacity(arr.len());
+                        for (i, e_item) in arr.iter().enumerate() {
+                            let t = e_item
+                                .get("old_string")
+                                .or_else(|| e_item.get("old_str"))
+                                .or_else(|| e_item.get("target"))
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    format!(
+                                        "files[{file_idx}] \"{fp}\" edit #{}: target / old_string parameter is required. Nothing was written.",
+                                        i + 1
+                                    )
+                                })?;
+                            let r = e_item
+                                .get("new_string")
+                                .or_else(|| e_item.get("new_str"))
+                                .or_else(|| e_item.get("replacement"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let all = e_item
+                                .get("replace_all")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            list.push((t.to_string(), r.to_string(), all));
+                        }
+                        list
+                    } else {
+                        let t = item
+                            .get("old_string")
+                            .or_else(|| item.get("old_str"))
+                            .or_else(|| item.get("target"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                format!(
+                                    "files[{file_idx}] \"{fp}\": edits or target / old_string parameter is required. Nothing was written."
+                                )
+                            })?;
+                        let r = item
+                            .get("new_string")
+                            .or_else(|| item.get("new_str"))
+                            .or_else(|| item.get("replacement"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let all = item
+                            .get("replace_all")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        vec![(t.to_string(), r.to_string(), all)]
+                    };
+
+                    let key = path_key_lower(&resolved);
+                    let entry_idx = if let Some(&existing_idx) = by_key.get(&key) {
+                        existing_idx
+                    } else {
+                        let before = fs::read_to_string(&resolved).map_err(|e| {
+                            format!("files[{file_idx}] \"{fp}\": {e}. Nothing was written.")
+                        })?;
+                        let idx = planned.len();
+                        planned.push(PlannedFileEdit {
+                            display_path: fp.to_string(),
+                            resolved: resolved.clone(),
+                            after: before.clone(),
+                            before,
+                            edit_count: 0,
+                        });
+                        by_key.insert(key, idx);
+                        idx
+                    };
+
+                    let slot = &mut planned[entry_idx];
+                    let orig_crlf = slot.before.contains("\r\n");
+                    let mut updated = slot.after.replace("\r\n", "\n");
+                    for (i, (raw_t, raw_r, replace_all)) in edit_items.iter().enumerate() {
+                        let t = raw_t.replace("\r\n", "\n");
+                        let r = raw_r.replace("\r\n", "\n");
+                        if !updated.contains(&t) {
+                            return Err(format!(
+                                "files[{file_idx}] \"{fp}\" edit #{} target snippet not found. Check whitespace and indentation. Nothing was written.",
+                                i + 1
+                            ));
+                        }
+                        updated = literal_replace(&updated, &t, &r, *replace_all);
+                    }
+                    if orig_crlf {
+                        updated = updated.replace('\n', "\r\n");
+                    }
+                    slot.after = updated;
+                    slot.edit_count += edit_items.len();
+                }
+
+                (planned, active, st.root_dir.clone())
+            };
+
+            let detail = planned
+                .iter()
+                .map(|p| relative_posix(&root_for_rel, &p.resolved))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let label = format!(
+                "Edit {} file{}",
+                planned.len(),
+                if planned.len() == 1 { "" } else { "s" }
+            );
+            gate(
+                state,
+                &mut call_gate,
+                "write",
+                &label,
+                &detail,
+                "changes multiple files (undo with revert_file)",
+                false,
+            )
+            .await?;
+
+            let mut applied: Vec<PlannedFileEdit> = Vec::with_capacity(planned.len());
+            for item in planned {
+                if let Err(e) = atomic_write_file(&item.resolved, &item.after, &active) {
+                    for prev in applied.into_iter().rev() {
+                        let _ = atomic_write_file(&prev.resolved, &prev.before, &active);
+                    }
+                    return Err(format!(
+                        "Batch edit failed at \"{}\": {e}. All files in this batch were rolled back.",
+                        item.display_path
+                    ));
+                }
+                applied.push(item);
+            }
+
+            let mut lines = Vec::with_capacity(applied.len());
+            let mut total_edits = 0usize;
+            {
+                let mut st = state.lock().unwrap();
+                for item in applied {
+                    total_edits += item.edit_count;
+                    st.undo_history.save(&item.resolved, item.before.clone());
+                    st.record_and_emit_file_change(
+                        sid,
+                        "modify",
+                        &item.resolved,
+                        name,
+                        Some(&item.before),
+                        Some(&item.after),
+                        false,
+                        false,
+                    );
+                    lines.push(format!(
+                        "- {} ({} edit{} applied)",
+                        item.display_path,
+                        item.edit_count,
+                        if item.edit_count == 1 { "" } else { "s" }
+                    ));
+                }
+            }
+
+            Ok(ToolOutput::Text(format!(
+                "Successfully edited {} file{} ({total_edits} total edit{}; snapshots saved for revert_file):\n{}",
+                lines.len(),
+                if lines.len() == 1 { "" } else { "s" },
+                if total_edits == 1 { "" } else { "s" },
+                lines.join("\n")
             )))
         }
 
@@ -3061,6 +3342,213 @@ pub async fn handle_tool_call(
             }))
         }
 
+        "delete_files" | "delete_multiple_files" => {
+            let raw_items = args
+                .get("paths")
+                .or_else(|| args.get("files"))
+                .and_then(|v| v.as_array())
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| {
+                    "paths parameter must be a non-empty array of file or folder paths.".to_string()
+                })?;
+            let default_recursive = args
+                .get("recursive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            struct PlannedDelete {
+                display_path: String,
+                resolved: PathBuf,
+                owning: PathBuf,
+                is_dir: bool,
+                file_len: u64,
+                bypass_preview: String,
+            }
+
+            let (planned, active, latch_home) = {
+                let st = state.lock().unwrap();
+                if st.is_read_only {
+                    return Err("Server running in read-only mode.".to_string());
+                }
+                let session_root = st.get_session_root_dir(sid);
+                let active = st.get_active_folders_list(sid);
+
+                let mut planned = Vec::with_capacity(raw_items.len());
+                let mut seen: HashSet<String> = HashSet::new();
+
+                for (idx, item) in raw_items.iter().enumerate() {
+                    let (fp, item_recursive) = if let Some(s) = item.as_str() {
+                        (s, default_recursive)
+                    } else if let Some(obj) = item.as_object() {
+                        let p = obj
+                            .get("path")
+                            .or_else(|| obj.get("file_path"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let rec = obj
+                            .get("recursive")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(default_recursive);
+                        (p, rec)
+                    } else {
+                        ("", default_recursive)
+                    };
+                    if fp.is_empty() {
+                        return Err(format!(
+                            "paths[{idx}] is empty or invalid. Nothing was deleted."
+                        ));
+                    }
+                    let resolved = validate_and_resolve(
+                        fp,
+                        &session_root,
+                        &active,
+                        ResolveOptions {
+                            allow_non_existent: false,
+                            strict_multi_folder_write: false,
+                            allow_env: st.allow_env_files,
+                        },
+                    )
+                    .map_err(|e| format!("paths[{idx}] \"{fp}\": {e} Nothing was deleted."))?;
+
+                    let resolved_key = path_key_lower(&resolved);
+                    if resolved_key == path_key_lower(&st.root_dir)
+                        || active.iter().any(|f| path_key_lower(f) == resolved_key)
+                        || st
+                            .configured_folders
+                            .iter()
+                            .any(|f| path_key_lower(f) == resolved_key)
+                    {
+                        return Err(format!(
+                            "Refusing to delete a workspace root folder (\"{fp}\"). Nothing was deleted."
+                        ));
+                    }
+                    if !seen.insert(resolved_key) {
+                        continue;
+                    }
+                    let meta = fs::metadata(&resolved)
+                        .map_err(|e| format!("paths[{idx}] \"{fp}\": {e}. Nothing was deleted."))?;
+                    let is_dir = meta.is_dir();
+                    if is_dir && !item_recursive {
+                        return Err(format!(
+                            "\"{fp}\" is a directory. Pass recursive: true to delete it and everything inside. Nothing was deleted."
+                        ));
+                    }
+                    assert_writable(&resolved, &active)
+                        .map_err(|e| format!("paths[{idx}] \"{fp}\": {e} Nothing was deleted."))?;
+                    let owning = find_owning_folder(&resolved, &active)
+                        .unwrap_or_else(|| st.root_dir.clone());
+                    let bypass_preview =
+                        get_trash_bypass_reason(&resolved, TRASH_SINGLE_ENTRY_CAP).to_string();
+                    planned.push(PlannedDelete {
+                        display_path: fp.to_string(),
+                        resolved,
+                        owning,
+                        is_dir,
+                        file_len: meta.len(),
+                        bypass_preview,
+                    });
+                }
+
+                (planned, active, st.latch_home_dir.clone())
+            };
+
+            let any_bypass = planned.iter().any(|p| !p.bypass_preview.is_empty());
+            let trash_note = if any_bypass {
+                "some items bypass Latch trash — permanent delete"
+            } else {
+                "kept in the Latch trash"
+            };
+            let detail = planned
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{}{}",
+                        relative_posix(&p.owning, &p.resolved),
+                        if p.is_dir { "/ (recursive)" } else { "" }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let label = format!(
+                "Delete {} item{}",
+                planned.len(),
+                if planned.len() == 1 { "" } else { "s" }
+            );
+            gate(
+                state,
+                &mut call_gate,
+                "delete-tool",
+                &label,
+                &detail,
+                &format!("deletes {} path(s) ({trash_note})", planned.len()),
+                false,
+            )
+            .await?;
+
+            let mut lines = Vec::with_capacity(planned.len());
+            for item in planned {
+                assert_writable(&item.resolved, &active)?;
+                let mut deleted_before: Option<String> = None;
+                let mut oversized = false;
+                if !item.is_dir && !is_binary_file(&item.resolved) {
+                    if (item.file_len as usize) <= MAX_READ_BYTES {
+                        if let Ok(text) = fs::read_to_string(&item.resolved) {
+                            state
+                                .lock()
+                                .unwrap()
+                                .undo_history
+                                .save(&item.resolved, text.clone());
+                            deleted_before = Some(text);
+                        }
+                    } else {
+                        oversized = true;
+                    }
+                }
+                let trash_res = move_to_trash(&item.resolved, &latch_home, &item.owning)?;
+                {
+                    let mut st = state.lock().unwrap();
+                    let sentinel = if oversized {
+                        Some("x".repeat(MAX_DIFF_BYTES + 1))
+                    } else {
+                        deleted_before.clone()
+                    };
+                    st.record_and_emit_file_change(
+                        sid,
+                        "delete",
+                        &item.resolved,
+                        "delete_files",
+                        sentinel.as_deref(),
+                        None,
+                        item.is_dir,
+                        item.is_dir || (!oversized && deleted_before.is_none()),
+                    );
+                }
+                let kind_label = if item.is_dir { "folder" } else { "file" };
+                if trash_res.bypassed {
+                    lines.push(format!(
+                        "- {} ({kind_label}; bypassed Latch trash: {})",
+                        item.display_path, trash_res.bypass_reason
+                    ));
+                } else {
+                    let tp = trash_res
+                        .trash_path
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "- {} ({kind_label}; Latch trash: {tp})",
+                        item.display_path
+                    ));
+                }
+            }
+
+            Ok(ToolOutput::Text(format!(
+                "Successfully deleted {} item{} (use revert_file to restore text files):\n{}",
+                lines.len(),
+                if lines.len() == 1 { "" } else { "s" },
+                lines.join("\n")
+            )))
+        }
+
         "search_files" => {
             let target_rel = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             let query = args
@@ -4355,5 +4843,111 @@ mod tests {
 
         let out = res.expect("git status should not time out or fail under large LATCH_* env");
         assert!(out.status.success(), "git status failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[tokio::test]
+    async fn edit_files_and_delete_files_batch_atomically_and_enforce_safety() {
+        let base = std::env::temp_dir().join(format!("latch-batch-tools-{}", unix_ms()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let file_a = ws.join("a.txt");
+        let file_b = ws.join("b.txt");
+        fs::write(&file_a, "alpha = 1\nbeta = 2\n").unwrap();
+        fs::write(&file_b, "hello world\n").unwrap();
+
+        let cfg = McpServerConfig {
+            root_dir: Some(ws.to_string_lossy().into_owned()),
+            read_only: false,
+            approval_mode: "turbo".to_string(),
+            ..Default::default()
+        };
+        let state = Arc::new(Mutex::new(McpState::from_config(&cfg)));
+        let ctx = RequestContext::default();
+
+        // System instructions prefer multi-file batch tools with size limit guidance.
+        let instr = get_harness_instructions(&state, "");
+        assert!(instr.contains("edit_files") && instr.contains("delete_files"));
+        assert!(instr.contains("1,000 lines") && instr.contains("45 KB"));
+        assert!(instr.contains("500 lines") && instr.contains("22 KB"));
+
+        // 1. Missing target snippet in second file leaves first file untouched (atomic validation).
+        let miss_err = handle_tool_call(
+            &state,
+            &ctx,
+            "edit_files",
+            &json!({
+                "files": [
+                    { "path": "a.txt", "target": "alpha = 1", "replacement": "alpha = 99" },
+                    { "path": "b.txt", "target": "DOES_NOT_EXIST", "replacement": "nope" }
+                ]
+            }),
+        )
+        .await
+        .err()
+        .expect("should fail when any file edit target is missing");
+        assert!(miss_err.contains("Nothing was written"), "{miss_err}");
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), "alpha = 1\nbeta = 2\n");
+
+        // 2. Valid multi-file + multi-hunk edit updates both files and supports revert_file.
+        let ok_edit = handle_tool_call(
+            &state,
+            &ctx,
+            "edit_files",
+            &json!({
+                "files": [
+                    {
+                        "path": "a.txt",
+                        "edits": [
+                            { "target": "alpha = 1", "replacement": "alpha = 10" },
+                            { "target": "beta = 2", "replacement": "beta = 20" }
+                        ]
+                    },
+                    { "path": "b.txt", "target": "world", "replacement": "latch" }
+                ]
+            }),
+        )
+        .await
+        .expect("batch edit should succeed");
+        match ok_edit {
+            ToolOutput::Text(t) => assert!(t.contains("2 files") && t.contains("3 total edits"), "{t}"),
+            _ => panic!("expected text output"),
+        }
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), "alpha = 10\nbeta = 20\n");
+        assert_eq!(fs::read_to_string(&file_b).unwrap(), "hello latch\n");
+
+        // 3. delete_files rejects batch if any entry is a workspace root, deleting nothing.
+        let real_ws = realpath_clean(&ws).unwrap();
+        let root_err = handle_tool_call(
+            &state,
+            &ctx,
+            "delete_files",
+            &json!({
+                "paths": ["a.txt", real_ws.to_string_lossy()],
+                "recursive": true
+            }),
+        )
+        .await
+        .err()
+        .expect("should refuse batch containing workspace root");
+        assert!(root_err.contains("workspace root"), "{root_err}");
+        assert!(file_a.exists(), "a.txt must not be deleted when batch fails validation");
+
+        // 4. Valid delete_files removes both files in one call.
+        let ok_del = handle_tool_call(
+            &state,
+            &ctx,
+            "delete_files",
+            &json!({ "paths": ["a.txt", "b.txt"] }),
+        )
+        .await
+        .expect("batch delete should succeed");
+        match ok_del {
+            ToolOutput::Text(t) => assert!(t.contains("2 items"), "{t}"),
+            _ => panic!("expected text output"),
+        }
+        assert!(!file_a.exists());
+        assert!(!file_b.exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

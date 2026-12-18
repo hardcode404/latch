@@ -2,13 +2,9 @@ use std::borrow::Cow;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// Embedded fallback copies of core UI/brand files so a standalone `latch-desktop.exe`
-/// can render `ui/index.html` and `ui/toast.html` verbatim even outside the repo.
-const EMBED_INDEX_HTML: &[u8] = include_bytes!("../../../ui/index.html");
-const EMBED_STYLES_CSS: &[u8] = include_bytes!("../../../ui/styles.css");
-const EMBED_APP_JS: &[u8] = include_bytes!("../../../ui/app.js");
+/// Embedded copies of LAN mobile UI and brand assets so a standalone `latch-desktop`
+/// binary can serve the mobile dashboard (`ui/mobile.html`) and icons even outside the repo.
 const EMBED_MD_DIFF_JS: &[u8] = include_bytes!("../../../ui/md-diff.js");
-const EMBED_TOAST_HTML: &[u8] = include_bytes!("../../../ui/toast.html");
 const EMBED_MOBILE_HTML: &[u8] = include_bytes!("../../../ui/mobile.html");
 const EMBED_LOGO_SVG: &[u8] = include_bytes!("../../../images/latch_logo.svg");
 const EMBED_LOGO_PNG: &[u8] = include_bytes!("../../../images/latch_logo.png");
@@ -26,10 +22,9 @@ pub struct AssetResolver {
 }
 
 impl AssetResolver {
-    /// Discover the Latch repo root on disk if available (for live dev reload),
-    /// falling back gracefully to embedded assets when running standalone.
-    /// In release builds, disk loading is disabled unless `LATCH_ASSET_ROOT` is explicitly set
-    /// so an untrusted working directory cannot hijack the desktop WebView UI.
+    /// Discover the Latch repo root on disk if available (for live dev reload of mobile assets
+    /// and chrome extension sync), falling back gracefully to embedded assets when standalone.
+    /// In release builds, disk loading is disabled unless `LATCH_ASSET_ROOT` is explicitly set.
     pub fn discover() -> Self {
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(env_root) = std::env::var("LATCH_ASSET_ROOT") {
@@ -59,7 +54,7 @@ impl AssetResolver {
 
         let disk_root = candidates
             .into_iter()
-            .find(|p| p.join("ui").join("index.html").is_file());
+            .find(|p| p.join("ui").join("mobile.html").is_file());
         Self { disk_root }
     }
 
@@ -80,7 +75,7 @@ impl AssetResolver {
         Cow::Borrowed(EMBED_LOGO_PNG)
     }
 
-    /// Resolve a custom-protocol request path (e.g. `/ui/index.html`, `/images/latch_logo.svg`)
+    /// Resolve a static asset request path (e.g. `/ui/mobile.html`, `/images/latch_logo.svg`)
     /// with strict path normalization and traversal rejection.
     pub fn resolve(&self, raw_uri_path: &str) -> AssetResponse {
         let clean = match normalize_uri_path(raw_uri_path) {
@@ -95,7 +90,7 @@ impl AssetResolver {
         };
 
         let rel = if clean.is_empty() || clean == "/" {
-            "ui/index.html".to_string()
+            "ui/mobile.html".to_string()
         } else {
             clean
         };
@@ -149,11 +144,7 @@ impl AssetResolver {
 
 fn lookup_embedded(rel: &str) -> Option<&'static [u8]> {
     match rel {
-        "ui/index.html" => Some(EMBED_INDEX_HTML),
-        "ui/styles.css" => Some(EMBED_STYLES_CSS),
-        "ui/app.js" => Some(EMBED_APP_JS),
         "ui/md-diff.js" => Some(EMBED_MD_DIFF_JS),
-        "ui/toast.html" => Some(EMBED_TOAST_HTML),
         "ui/mobile.html" => Some(EMBED_MOBILE_HTML),
         "images/latch_logo.svg" => Some(EMBED_LOGO_SVG),
         "images/latch_logo.png" => Some(EMBED_LOGO_PNG),
@@ -205,25 +196,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_core_ui_and_relative_logo() {
+    fn resolves_mobile_ui_and_relative_logo() {
         let resolver = AssetResolver::with_disk_root(None);
 
-        let idx = resolver.resolve("/ui/index.html");
-        assert_eq!(idx.status, 200);
-        assert_eq!(idx.mime, "text/html; charset=utf-8");
-        assert!(std::str::from_utf8(&idx.body)
+        let mobile = resolver.resolve("/ui/mobile.html");
+        assert_eq!(mobile.status, 200);
+        assert_eq!(mobile.mime, "text/html; charset=utf-8");
+        assert!(std::str::from_utf8(&mobile.body)
             .unwrap()
             .contains("Latch"));
+
+        let diff_js = resolver.resolve("/ui/md-diff.js?v=1");
+        assert_eq!(diff_js.status, 200);
+        assert_eq!(diff_js.mime, "application/javascript; charset=utf-8");
 
         let logo = resolver.resolve("/ui/../images/latch_logo.svg");
         assert_eq!(logo.status, 200);
         assert_eq!(logo.mime, "image/svg+xml");
-
-        let toast = resolver.resolve("/ui/toast.html?v=1");
-        assert_eq!(toast.status, 200);
-        assert!(std::str::from_utf8(&toast.body)
-            .unwrap()
-            .contains("toastApi"));
     }
 
     #[test]

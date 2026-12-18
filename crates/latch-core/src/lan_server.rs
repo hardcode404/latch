@@ -1006,7 +1006,8 @@ async fn api_inst_clear_logs(
         return resp;
     }
     h.inner.instances.clear_logs(&id);
-    json_resp(StatusCode::OK, json!({ "ok": true }))
+    let inst = h.inner.instances.get_instance(&id);
+    json_resp(StatusCode::OK, json!({ "ok": true, "instance": inst }))
 }
 
 async fn api_inst_answer_approval(
@@ -1049,7 +1050,11 @@ async fn api_inst_clear_exited_commands(
     let body = parse_json_body(&body_bytes).unwrap_or_else(|_| json!({}));
     let folder = body.get("folder").and_then(Value::as_str).unwrap_or("");
     let removed = h.inner.instances.clear_exited_commands(&id, folder);
-    json_resp(StatusCode::OK, json!({ "ok": true, "removed": removed }))
+    let inst = h.inner.instances.get_instance(&id);
+    json_resp(
+        StatusCode::OK,
+        json!({ "ok": true, "removed": removed, "instance": inst }),
+    )
 }
 
 async fn api_inst_stop_command(

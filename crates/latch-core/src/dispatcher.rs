@@ -608,7 +608,7 @@ impl CoreState {
                             "preset": s.desktop_notification_preset,
                             "donePreset": s.desktop_notification_done_preset,
                             "volume": s.desktop_notification_volume,
-                            "runtime": "rust-axum-wry"
+                            "runtime": "rust-axum-gpui"
                         }),
                     )
                 }

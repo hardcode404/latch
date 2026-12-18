@@ -1433,6 +1433,17 @@
             const payload = state.cmdFolderFilter !== 'all' ? { folder: state.cmdFolderFilter } : {};
             const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/clear-exited`, { method: 'POST', body: JSON.stringify(payload) });
             const n = Number(res && res.removed) || 0;
+            if (res && res.instance) {
+              const idx = state.instances.findIndex((i) => i.id === res.instance.id);
+              if (idx !== -1) state.instances[idx] = res.instance;
+            } else if (n > 0) {
+              inst.commands = (inst.commands || []).filter((c) => {
+                if (c.status === 'running') return true;
+                if (state.cmdFolderFilter === 'all') return false;
+                return normalizePathKey(resolveCommandOwnerFolder(inst, c)) !== normalizePathKey(state.cmdFolderFilter);
+              });
+            }
+            renderAll();
             showToast(n > 0 ? `Cleared ${n} exited command${n === 1 ? '' : 's'}` : 'No exited commands to clear');
           } catch (err) { showToast(err.message || 'Failed to clear commands'); }
         };
@@ -1443,6 +1454,13 @@
           try {
             const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/commands/clear-exited`, { method: 'POST', body: '{}' });
             const n = Number(res && res.removed) || 0;
+            if (res && res.instance) {
+              const idx = state.instances.findIndex((i) => i.id === res.instance.id);
+              if (idx !== -1) state.instances[idx] = res.instance;
+            } else if (n > 0) {
+              inst.commands = (inst.commands || []).filter((c) => c.status === 'running');
+            }
+            renderAll();
             showToast(n > 0 ? `Cleared ${n} exited command${n === 1 ? '' : 's'} across instance` : 'No exited commands to clear');
           } catch (err) { showToast(err.message || 'Failed to clear commands'); }
         };
@@ -1506,8 +1524,17 @@
       });
       if ($('mBtnClearLogs')) {
         $('mBtnClearLogs').onclick = async () => {
-          await api(`/api/instances/${encodeURIComponent(inst.id)}/logs/clear`, { method: 'POST', body: '{}' });
-          showToast('Logs cleared');
+          try {
+            const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/logs/clear`, { method: 'POST', body: '{}' });
+            if (res && res.instance) {
+              const idx = state.instances.findIndex((i) => i.id === res.instance.id);
+              if (idx !== -1) state.instances[idx] = res.instance;
+            } else {
+              inst.logs = [];
+            }
+            renderAll();
+            showToast('Logs cleared');
+          } catch (err) { showToast(err.message || 'Failed to clear logs'); }
         };
       }
     }

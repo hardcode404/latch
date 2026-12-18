@@ -1,31 +1,149 @@
 #[cfg(target_os = "windows")]
 mod imp {
+    use std::collections::HashMap;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, RECT,
+        WAIT_OBJECT_0, WPARAM,
     };
     use windows_sys::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+        DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_TRANSITIONS_FORCEDISABLED,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, GetDeviceCaps, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, HDC, LOGPIXELSX, SRCCOPY,
     };
     use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
     use windows_sys::Win32::System::Threading::{
         AttachThreadInput, CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentProcessId,
         GetCurrentThreadId, OpenEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent,
         WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetForegroundWindow,
-        GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, SystemParametersInfoW, ASFW_ANY, GWL_EXSTYLE, HWND_TOPMOST, SPI_GETWORKAREA,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SW_HIDE, SW_RESTORE, SW_SHOW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST,
+        AllowSetForegroundWindow, BringWindowToTop, CallWindowProcW, EnumWindows,
+        GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, ASFW_ANY, GWLP_WNDPROC,
+        GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, MA_NOACTIVATE, SPI_GETWORKAREA, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
+        SW_SHOW, WM_MOUSEACTIVATE, WM_NCDESTROY, WNDPROC, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN,
+        WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
+
+    fn toast_orig_procs() -> &'static Mutex<HashMap<isize, isize>> {
+        static MAP: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    unsafe extern "system" fn toast_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // GPUI's Windows backend unconditionally answers MA_ACTIVATE to WM_MOUSEACTIVATE,
+        // which can absorb/redirect the first click on WS_EX_NOACTIVATE popup toasts.
+        if msg == WM_MOUSEACTIVATE {
+            return MA_NOACTIVATE as LRESULT;
+        }
+        let orig_ptr = if msg == WM_NCDESTROY {
+            toast_orig_procs()
+                .lock()
+                .ok()
+                .and_then(|mut m| m.remove(&(hwnd as isize)))
+        } else {
+            toast_orig_procs()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&(hwnd as isize)).copied())
+        };
+        if let Some(orig) = orig_ptr {
+            let proc: WNDPROC = std::mem::transmute(orig);
+            return CallWindowProcW(proc, hwnd, msg, wparam, lparam);
+        }
+        0
+    }
+
+    unsafe fn install_toast_subclass(hwnd: HWND) {
+        let target = toast_wnd_proc as *const () as isize;
+        let current = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if current == 0 || current == target {
+            return;
+        }
+        let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, target);
+        if prev != 0 {
+            if let Ok(mut m) = toast_orig_procs().lock() {
+                m.insert(hwnd as isize, prev);
+            }
+        }
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> i32;
+    }
+
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut core::ffi::c_void,
+        cb_data: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut core::ffi::c_void;
+        fn GetProcAddress(
+            h_module: *mut core::ffi::c_void,
+            lp_proc_name: *const u8,
+        ) -> *mut core::ffi::c_void;
+    }
+
+    /// Clear `SetWindowCompositionAttribute` back to `ACCENT_DISABLED` (0) so Windows 11 does not
+    /// paint a dark translucent `ACCENT_ENABLE_TRANSPARENTGRADIENT` backdrop or 1px white top bar
+    /// over GPUI's premultiplied-alpha DirectComposition swapchain.
+    unsafe fn disable_window_accent_policy(hwnd: HWND) {
+        let user32 = GetModuleHandleA(c"user32.dll".as_ptr().cast());
+        if user32.is_null() {
+            return;
+        }
+        let proc = GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr().cast());
+        if proc.is_null() {
+            return;
+        }
+        type SwcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+        let swca: SwcaFn = std::mem::transmute(proc);
+        let mut accent = AccentPolicy {
+            accent_state: 0, // ACCENT_DISABLED
+            accent_flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: 19, // WCA_ACCENT_POLICY
+            pv_data: (&mut accent as *mut AccentPolicy).cast(),
+            cb_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        let _ = swca(hwnd, &mut data);
+    }
 
     /// Style the Windows 11 frameless main window border in neutral gray (matching muted font color)
     /// and paint the 1px DWM non-client top inset with the titlebar background color so the
@@ -72,19 +190,73 @@ mod imp {
         }
     }
 
-    /// Configure a Win32 HWND as a non-focus-stealing, taskbar-hidden, always-on-top toast overlay.
+    /// Configure a Win32 HWND as a truly borderless, non-focus-stealing, taskbar-hidden,
+    /// always-on-top DirectComposition transparent toast overlay with zero DWM frame or backdrop.
     pub fn configure_toast_window(hwnd_raw: isize) {
         if hwnd_raw == 0 {
             return;
         }
         let hwnd = hwnd_raw as HWND;
         unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            // Strip overlapped/caption/frame bits and use pure WS_POPUP so Windows 11 never draws
+            // a 1px white non-client top border or DWM drop shadow around the overlay HWND.
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let strip = (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME | WS_SYSMENU) as isize;
+            let next_style = (style & !strip)
+                | (WS_POPUP as isize)
+                | (WS_CLIPSIBLINGS as isize)
+                | (WS_CLIPCHILDREN as isize);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, next_style);
+
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let next = (ex & !(WS_EX_APPWINDOW as isize))
+            let next_ex = (ex & !(WS_EX_APPWINDOW as isize))
                 | (WS_EX_NOACTIVATE as isize)
                 | (WS_EX_TOOLWINDOW as isize)
                 | (WS_EX_TOPMOST as isize);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+
+            let ncrp: i32 = DWMNCRP_DISABLED;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY as u32,
+                (&ncrp as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let border_none: u32 = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                (&border_none as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let corner_none: i32 = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&corner_none as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let no_transitions: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                (&no_transitions as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            // DWMWA_SYSTEMBACKDROP_TYPE (38) = DWMSBT_NONE (1) on Windows 11 22H2+
+            let backdrop_none: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                38,
+                (&backdrop_none as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            disable_window_accent_policy(hwnd);
+            install_toast_subclass(hwnd);
+
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -109,7 +281,12 @@ mod imp {
             return;
         }
         let hwnd = hwnd_raw as HWND;
-        let clamped_h = height_logical.clamp(0.0, 580.0).ceil();
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+        }
+        let clamped_h = height_logical.clamp(0.0, 640.0).ceil();
         if clamped_h <= 0.0 {
             hide_toast_window(hwnd_raw);
             return;
@@ -154,12 +331,15 @@ mod imp {
         if hwnd_raw == 0 {
             return;
         }
+        let hwnd = hwnd_raw as HWND;
         unsafe {
-            ShowWindow(hwnd_raw as HWND, SW_HIDE);
+            if IsWindow(hwnd) != 0 {
+                ShowWindow(hwnd, SW_HIDE);
+            }
         }
     }
 
-    /// Query the primary monitor work area for diagnostics / tests.
+    /// Query the primary monitor work area in physical pixels for diagnostics / positioning.
     pub fn primary_work_area() -> (i32, i32, i32, i32) {
         let mut work = RECT {
             left: 0,
@@ -176,6 +356,23 @@ mod imp {
             );
         }
         (work.left, work.top, work.right, work.bottom)
+    }
+
+    /// Query the primary monitor DPI scale factor (e.g. 1.0 at 96 DPI, 1.5 at 144 DPI).
+    pub fn primary_scale_factor() -> f64 {
+        unsafe {
+            let dc = GetDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return 1.0;
+            }
+            let dpi = GetDeviceCaps(dc, LOGPIXELSX as i32);
+            ReleaseDC(std::ptr::null_mut(), dc);
+            if dpi > 0 {
+                (dpi as f64) / 96.0
+            } else {
+                1.0
+            }
+        }
     }
 
     struct EnumState {
@@ -499,6 +696,114 @@ mod imp {
             let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
         }
     }
+
+    pub fn process_working_set_mb() -> f64 {
+        let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let ok = unsafe {
+            GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb)
+        };
+        if ok != 0 {
+            ((counters.WorkingSetSize as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Capture a window's full DirectComposition surface into a PNG file (for automated visual QA).
+    pub fn capture_window_png(hwnd_raw: isize, out_path: &Path) -> Result<(), String> {
+        if hwnd_raw == 0 {
+            return Err("null hwnd".to_string());
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return Err("GetWindowRect failed".to_string());
+            }
+            let width = (rect.right - rect.left).max(1);
+            let height = (rect.bottom - rect.top).max(1);
+
+            let screen_dc = GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err("GetDC failed".to_string());
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bmp = CreateCompatibleBitmap(screen_dc, width, height);
+            if mem_dc.is_null() || bmp.is_null() {
+                if !bmp.is_null() {
+                    DeleteObject(bmp);
+                }
+                if !mem_dc.is_null() {
+                    DeleteDC(mem_dc);
+                }
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return Err("CreateCompatibleBitmap failed".to_string());
+            }
+            let old = SelectObject(mem_dc, bmp);
+
+            // PW_RENDERFULLCONTENT (2) captures D3D11/DirectComposition surfaces cleanly.
+            let pw_ok = PrintWindow(hwnd, mem_dc, 2) != 0;
+            if !pw_ok {
+                let _ = BitBlt(mem_dc, 0, 0, width, height, screen_dc, rect.left, rect.top, SRCCOPY);
+            }
+
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height, // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [std::mem::zeroed()],
+            };
+
+            let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+            let lines = GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                height as u32,
+                pixels.as_mut_ptr().cast(),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+            if lines == 0 {
+                return Err("GetDIBits failed".to_string());
+            }
+
+            // Convert BGRA -> RGBA with full opacity
+            for chunk in pixels.as_chunks_mut::<4>().0 {
+                chunk.swap(0, 2);
+                chunk[3] = 255;
+            }
+
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let img_buf = image::RgbaImage::from_raw(width as u32, height as u32, pixels)
+                .ok_or_else(|| "RgbaImage buffer mismatch".to_string())?;
+            img_buf.save(out_path).map_err(|e| e.to_string())
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -575,6 +880,9 @@ mod imp {
     pub fn primary_work_area() -> (i32, i32, i32, i32) {
         (0, 0, 1280, 720)
     }
+    pub fn primary_scale_factor() -> f64 {
+        1.0
+    }
 
     pub fn focus_browser_window(browser_process: &str, tab_title: &str, _platform: &str) -> bool {
         #[cfg(target_os = "macos")]
@@ -620,12 +928,28 @@ mod imp {
     }
     pub fn bring_window_to_front(_hwnd_raw: isize) {}
     pub fn trim_process_working_set() {}
+    pub fn process_working_set_mb() -> f64 {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+                if let Some(rss_pages) = statm.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()) {
+                    let mb = (rss_pages as f64 * 4096.0) / (1024.0 * 1024.0);
+                    return (mb * 100.0).round() / 100.0;
+                }
+            }
+        }
+        0.0
+    }
+    pub fn capture_window_png(_hwnd_raw: isize, _out_path: &std::path::Path) -> Result<(), String> {
+        Err("capture_window_png is only implemented on Windows".to_string())
+    }
 }
 
 pub use imp::{
-    acquire_single_instance, bring_window_to_front, configure_main_window_chrome,
-    configure_toast_window, focus_browser_window, hide_toast_window, position_toast_bottom_right,
-    primary_work_area, trim_process_working_set, SingleInstanceGuard,
+    acquire_single_instance, bring_window_to_front, capture_window_png,
+    configure_main_window_chrome, configure_toast_window, focus_browser_window, hide_toast_window,
+    position_toast_bottom_right, primary_scale_factor, primary_work_area, process_working_set_mb,
+    trim_process_working_set, SingleInstanceGuard,
 };
 
 #[cfg(all(test, target_os = "windows"))]

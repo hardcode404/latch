@@ -272,7 +272,7 @@ impl NotifierHandle {
             "donePreset": sanitize_preset(&s.desktop_notification_done_preset, "cadence"),
             "volume": s.desktop_notification_volume,
             "notifyInternalApprovals": s.notify_internal_approvals,
-            "runtime": "rust-axum-wry"
+            "runtime": "rust-axum-gpui"
         })
     }
 
