@@ -216,6 +216,12 @@ function syncSidebarLayout() {
   shell.style.setProperty('--right-width', `${state.rightWidth}px`);
   shell.classList.toggle('left-collapsed', state.leftCollapsed);
   shell.classList.toggle('right-collapsed', state.rightCollapsed);
+  if (el('btnTitlebarToggleLeft')) {
+    el('btnTitlebarToggleLeft').classList.toggle('is-active', !state.leftCollapsed);
+  }
+  if (el('btnTitlebarToggleRight')) {
+    el('btnTitlebarToggleRight').classList.toggle('is-active', !state.rightCollapsed);
+  }
 }
 
 function initSidebarResizers() {
@@ -3168,11 +3174,78 @@ if (el('renameInstInput')) {
   });
 }
 
-el('btnToggleLeft').onclick = () => toggleLeftSidebar();
-el('btnToggleLeftArch').onclick = () => toggleLeftSidebar();
-el('btnToggleRight').onclick = () => toggleRightSidebar();
-el('btnToggleRightArch').onclick = () => toggleRightSidebar();
-el('btnCloseRightSidebar').onclick = () => toggleRightSidebar(true);
+if (el('btnToggleLeft')) el('btnToggleLeft').onclick = () => toggleLeftSidebar();
+if (el('btnToggleLeftArch')) el('btnToggleLeftArch').onclick = () => toggleLeftSidebar();
+if (el('btnToggleRight')) el('btnToggleRight').onclick = () => toggleRightSidebar();
+if (el('btnToggleRightArch')) el('btnToggleRightArch').onclick = () => toggleRightSidebar();
+if (el('btnTitlebarToggleLeft')) el('btnTitlebarToggleLeft').onclick = () => toggleLeftSidebar();
+if (el('btnTitlebarToggleRight')) el('btnTitlebarToggleRight').onclick = () => toggleRightSidebar();
+if (el('btnCloseRightSidebar')) el('btnCloseRightSidebar').onclick = () => toggleRightSidebar(true);
+
+function applyWindowMaximizedState(isMaximized) {
+  const frame = el('appFrame');
+  if (frame) frame.classList.toggle('is-maximized', Boolean(isMaximized));
+  if (el('winMaxIcon')) el('winMaxIcon').classList.toggle('hidden', Boolean(isMaximized));
+  if (el('winRestoreIcon')) el('winRestoreIcon').classList.toggle('hidden', !isMaximized);
+  if (el('btnWinMax')) {
+    el('btnWinMax').title = isMaximized ? 'Restore Down' : 'Maximize';
+    el('btnWinMax').setAttribute('aria-label', isMaximized ? 'Restore Down' : 'Maximize');
+  }
+}
+
+(function initCustomTitlebar() {
+  const api = window.latchApi || {};
+  if (el('btnWinMin')) {
+    el('btnWinMin').onclick = () => api.windowMinimize && api.windowMinimize().catch(() => {});
+  }
+  if (el('btnWinMax')) {
+    el('btnWinMax').onclick = () => {
+      if (!api.windowToggleMaximize) return;
+      api.windowToggleMaximize().then((res) => {
+        if (res && typeof res.maximized === 'boolean') applyWindowMaximizedState(res.maximized);
+      }).catch(() => {});
+    };
+  }
+  if (el('btnWinClose')) {
+    el('btnWinClose').onclick = () => api.windowClose && api.windowClose().catch(() => {});
+  }
+
+  const titlebar = el('appTitlebar');
+  if (titlebar) {
+    titlebar.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || e.detail > 1) return;
+      if (e.target.closest('button, a, input, select, textarea')) return;
+      if (api.windowStartDrag) api.windowStartDrag().catch(() => {});
+    });
+    titlebar.addEventListener('dblclick', (e) => {
+      if (e.target.closest('button, a, input, select, textarea')) return;
+      if (!api.windowToggleMaximize) return;
+      api.windowToggleMaximize().then((res) => {
+        if (res && typeof res.maximized === 'boolean') applyWindowMaximizedState(res.maximized);
+      }).catch(() => {});
+    });
+  }
+
+  document.querySelectorAll('[data-resize]').forEach((grip) => {
+    grip.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const dir = grip.dataset.resize;
+      if (dir && api.windowStartResize) api.windowStartResize(dir).catch(() => {});
+    });
+  });
+
+  if (typeof api.onWindowState === 'function') {
+    api.onWindowState((st) => {
+      if (st && typeof st.maximized === 'boolean') applyWindowMaximizedState(st.maximized);
+    });
+  }
+  if (typeof api.windowGetState === 'function') {
+    api.windowGetState().then((st) => {
+      if (st && typeof st.maximized === 'boolean') applyWindowMaximizedState(st.maximized);
+    }).catch(() => {});
+  }
+})();
 
 el('rightSubTabs').querySelectorAll('.rsub-btn').forEach((btn) => {
   btn.onclick = async () => {

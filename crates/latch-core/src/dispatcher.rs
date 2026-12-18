@@ -14,7 +14,12 @@ use crate::power::execute_system_power_action;
 pub enum CoreAction {
     None,
     SetZoom(f64),
-    ThemeChanged(String),
+    SettingsUpdated {
+        theme: String,
+        theme_changed: bool,
+        brand_title: String,
+        minimize_to_tray: bool,
+    },
     ShowToast(Box<ToastPayload>),
 }
 
@@ -102,10 +107,17 @@ impl CoreState {
                 if let Some(lan) = &self.lan {
                     let _ = lan.sync_from_settings().await;
                 }
-                let action = if theme_changed {
-                    CoreAction::ThemeChanged(mgr.resolved_theme().to_string())
+                let s = mgr.get_settings_struct();
+                let brand_title = if s.brand_title.trim().is_empty() {
+                    "Latch".to_string()
                 } else {
-                    CoreAction::None
+                    s.brand_title
+                };
+                let action = CoreAction::SettingsUpdated {
+                    theme: mgr.resolved_theme().to_string(),
+                    theme_changed,
+                    brand_title,
+                    minimize_to_tray: s.minimize_to_tray,
                 };
                 DispatchOutcome::ok_with_action(id, updated, action)
             }
@@ -607,9 +619,18 @@ impl CoreState {
                     let mut req: NotifyRequest =
                         serde_json::from_value(first.clone()).unwrap_or_default();
                     let is_done = req.kind.as_deref() == Some("done");
+                    let brand = if s.brand_title.trim().is_empty() {
+                        "Latch".to_string()
+                    } else {
+                        s.brand_title
+                    };
                     req.force = Some(true);
+                    req.focus_main_window = Some(true);
                     if req.platform.is_none() {
-                        req.platform = Some(s.brand_title);
+                        req.platform = Some(brand.clone());
+                    }
+                    if req.cta_text.is_none() {
+                        req.cta_text = Some(format!("Click to focus {brand}"));
                     }
                     if req.badge.is_none() {
                         req.badge = Some(if is_done { "DONE" } else { "APPROVAL" }.to_string());
@@ -975,11 +996,19 @@ mod tests {
             .dispatch_async(LatchInvokeRequest {
                 id: 1,
                 channel: "latch:update-settings".to_string(),
-                args: vec![json!({ "patch": { "theme": "light", "uiScale": 110 } })],
+                args: vec![json!({ "patch": { "theme": "light", "uiScale": 110, "brandTitle": "MyLatch", "minimizeToTray": true } })],
             })
             .await;
         assert!(r1.response.ok);
-        assert!(matches!(r1.action, CoreAction::ThemeChanged(ref t) if t == "light"));
+        assert!(matches!(
+            r1.action,
+            CoreAction::SettingsUpdated {
+                ref theme,
+                theme_changed: true,
+                ref brand_title,
+                minimize_to_tray: true,
+            } if theme == "light" && brand_title == "MyLatch"
+        ));
         assert!(home.join("gui-settings.json").is_file());
 
         let r2 = core

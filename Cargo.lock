@@ -1502,6 +1502,7 @@ dependencies = [
  "if-addrs",
  "latch-mcp",
  "latch-protocol",
+ "reqwest",
  "scrypt",
  "serde",
  "serde_json",

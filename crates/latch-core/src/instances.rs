@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -220,6 +220,7 @@ struct InstanceManagerInner {
     server_script_path: Option<PathBuf>,
     default_brand_icon: String,
     tunnels_enabled: AtomicBool,
+    tunnel_health_interval_sec: Arc<AtomicU32>,
     notifier: Mutex<Option<NotifierHandle>>,
     event_sink: Option<EventSink>,
     state: Mutex<ManagerState>,
@@ -263,6 +264,7 @@ impl InstanceManager {
 
         let tunnels_on = !cfg!(test)
             && std::env::var("LATCH_NO_TUNNELS").ok().as_deref() != Some("1");
+        let health_sec = settings.tunnel_health_interval_sec.min(3600);
 
         let mgr = Self {
             inner: Arc::new(InstanceManagerInner {
@@ -273,6 +275,7 @@ impl InstanceManager {
                 server_script_path: None,
                 default_brand_icon,
                 tunnels_enabled: AtomicBool::new(tunnels_on),
+                tunnel_health_interval_sec: Arc::new(AtomicU32::new(health_sec)),
                 notifier: Mutex::new(None),
                 event_sink,
                 state: Mutex::new(ManagerState {
@@ -371,6 +374,20 @@ impl InstanceManager {
         }
     }
 
+    pub fn reconcile_commands(&self, id: Option<&str>) {
+        if let Ok(st) = self.inner.state.lock() {
+            if let Some(target_id) = id {
+                if let Some(inst) = st.instances.get(target_id) {
+                    inst.send_control(json!({ "type": "reconcile-jobs" }));
+                }
+            } else {
+                for inst in st.instances.values() {
+                    inst.send_control(json!({ "type": "reconcile-jobs" }));
+                }
+            }
+        }
+    }
+
     pub fn set_notifier(&self, notifier: NotifierHandle) {
         let settings = self.get_settings_struct();
         notifier.update_settings(settings);
@@ -442,7 +459,11 @@ impl InstanceManager {
                     if let Ok(mut next) = serde_json::from_value::<AppSettings>(cur) {
                         next.ui_scale = next.ui_scale.clamp(80, 135);
                         next.max_log_lines = next.max_log_lines.clamp(50, 5000);
+                        next.tunnel_health_interval_sec = next.tunnel_health_interval_sec.min(3600);
                         next.brand_icon = sanitize_brand_icon(&next.brand_icon);
+                        self.inner
+                            .tunnel_health_interval_sec
+                            .store(next.tunnel_health_interval_sec, Ordering::Relaxed);
                         let log_cap = next.max_log_lines as usize;
                         for inst in st.instances.values_mut() {
                             if inst.logs.len() > log_cap {
@@ -980,6 +1001,7 @@ impl InstanceManager {
                 ts_path_opt,
                 cfg.port,
                 cfg.tailscale_https_port,
+                Arc::clone(&self.inner.tunnel_health_interval_sec),
                 callback,
             );
             if let Ok(mut st) = self.inner.state.lock() {
@@ -995,6 +1017,17 @@ impl InstanceManager {
         let on_status = Arc::new(move |msg: String| {
             mgr_status.emit(CoreEvent::GlobalStatus(msg));
         });
+        let mgr_token = self.clone();
+        let id_token = id.to_string();
+        let auth_token_fn: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || {
+            mgr_token
+                .inner
+                .state
+                .lock()
+                .ok()
+                .and_then(|st| st.instances.get(&id_token).map(|i| i.config.auth_token.clone()))
+                .unwrap_or_default()
+        });
         match ensure_cloudflared_binary(&self.inner.cloudflared_bin_dir, Some(on_status)).await {
             Ok(bin) => {
                 let active = spawn_cloudflare_tunnel(
@@ -1004,6 +1037,8 @@ impl InstanceManager {
                     cfg.tunnel_mode == "named" && !cfg.tunnel_token.trim().is_empty(),
                     cfg.tunnel_token,
                     cfg.fixed_public_url,
+                    auth_token_fn,
+                    Arc::clone(&self.inner.tunnel_health_interval_sec),
                     callback,
                 );
                 if let Ok(mut st) = self.inner.state.lock() {

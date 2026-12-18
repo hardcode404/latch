@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -612,6 +612,74 @@ pub async fn ensure_cloudflared_binary(
     Ok(final_path)
 }
 
+enum HealthProbeOutcome {
+    Ok,
+    AuthRejected(u16),
+    Failed(String),
+}
+
+async fn probe_tunnel_status_url(
+    client: &reqwest::Client,
+    url: &str,
+    auth_token: &str,
+    timeout: Duration,
+) -> HealthProbeOutcome {
+    let mut req = client
+        .get(url)
+        .header("X-Bridge-Health-Probe", "1")
+        .timeout(timeout);
+    if !auth_token.is_empty() {
+        req = req.header("Authorization", format!("Bearer {auth_token}"));
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            if resp.status().is_success() {
+                HealthProbeOutcome::Ok
+            } else if code == 401 || code == 403 {
+                HealthProbeOutcome::AuthRejected(code)
+            } else {
+                HealthProbeOutcome::Failed(format!("HTTP {code}"))
+            }
+        }
+        Err(err) => HealthProbeOutcome::Failed(err.to_string()),
+    }
+}
+
+async fn wait_health_interval(
+    stopped: &AtomicBool,
+    attempt_done: Option<&AtomicBool>,
+    health_interval_sec: &AtomicU32,
+    override_delay_sec: Option<u32>,
+) -> bool {
+    let mut waited_ms: u64 = 0;
+    loop {
+        if stopped.load(Ordering::SeqCst)
+            || attempt_done.map(|a| a.load(Ordering::SeqCst)).unwrap_or(false)
+        {
+            return false;
+        }
+        let configured = health_interval_sec.load(Ordering::Relaxed);
+        if configured == 0 {
+            waited_ms = 0;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        let target_sec = match override_delay_sec {
+            Some(ov) => configured.min(ov).max(1),
+            None => configured.max(5),
+        };
+        let target_ms = u64::from(target_sec) * 1000;
+        if waited_ms >= target_ms {
+            return true;
+        }
+        let step_ms = (target_ms - waited_ms).min(1000);
+        tokio::time::sleep(Duration::from_millis(step_ms)).await;
+        waited_ms = waited_ms.saturating_add(step_ms);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_cloudflare_tunnel(
     rt_handle: &tokio::runtime::Handle,
     cloudflared_bin: PathBuf,
@@ -619,6 +687,8 @@ pub fn spawn_cloudflare_tunnel(
     use_named_tunnel: bool,
     tunnel_token: String,
     fixed_public_url: String,
+    auth_token_fn: Arc<dyn Fn() -> String + Send + Sync>,
+    health_interval_sec: Arc<AtomicU32>,
     cb: TunnelCallback,
 ) -> ActiveTunnel {
     let stopped = Arc::new(AtomicBool::new(false));
@@ -629,6 +699,10 @@ pub fn spawn_cloudflare_tunnel(
 
     rt_handle.spawn(async move {
         let mut attempt: u32 = 0;
+        let http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
 
         while !stopped_task.load(Ordering::SeqCst) {
             attempt = attempt.saturating_add(1);
@@ -684,17 +758,21 @@ pub fn spawn_cloudflare_tunnel(
                 }
             };
 
+            let current_child_pid = child.id();
             if let Ok(mut g) = pid_task.lock() {
-                *g = child.id();
+                *g = current_child_pid;
             }
 
             let announced = Arc::new(AtomicBool::new(false));
+            let active_url_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let attempt_done = Arc::new(AtomicBool::new(false));
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
 
             let spawn_reader = |stream: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
                                 cb_r: TunnelCallback,
                                 ann: Arc<AtomicBool>,
+                                url_slot: Arc<Mutex<Option<String>>>,
                                 fixed_url: String,
                                 named: bool| {
                 tokio::spawn(async move {
@@ -707,6 +785,9 @@ pub fn spawn_cloudflare_tunnel(
                         if !ann.load(Ordering::SeqCst) {
                             if let Some(url) = extract_trycloudflare_url(trimmed) {
                                 ann.store(true, Ordering::SeqCst);
+                                if let Ok(mut g) = url_slot.lock() {
+                                    *g = Some(url.clone());
+                                }
                                 cb_r(TunnelCallbackEvent::Log {
                                     level: "info".to_string(),
                                     message: format!("Cloudflare quick tunnel online: {url}"),
@@ -725,6 +806,9 @@ pub fn spawn_cloudflare_tunnel(
                                 && !fixed_url.is_empty()
                             {
                                 ann.store(true, Ordering::SeqCst);
+                                if let Ok(mut g) = url_slot.lock() {
+                                    *g = Some(fixed_url.clone());
+                                }
                                 cb_r(TunnelCallbackEvent::State {
                                     status: "online".to_string(),
                                     url: Some(fixed_url.clone()),
@@ -745,6 +829,7 @@ pub fn spawn_cloudflare_tunnel(
                     Box::new(s),
                     Arc::clone(&cb),
                     Arc::clone(&announced),
+                    Arc::clone(&active_url_slot),
                     fixed_public_url.clone(),
                     use_named_tunnel,
                 );
@@ -754,12 +839,109 @@ pub fn spawn_cloudflare_tunnel(
                     Box::new(s),
                     Arc::clone(&cb),
                     Arc::clone(&announced),
+                    Arc::clone(&active_url_slot),
                     fixed_public_url.clone(),
                     use_named_tunnel,
                 );
             }
 
+            // Periodic remote + local health probe matching VizBridge tunnel-manager.js
+            let probe_handle = {
+                let stopped_p = Arc::clone(&stopped_task);
+                let done_p = Arc::clone(&attempt_done);
+                let url_p = Arc::clone(&active_url_slot);
+                let interval_p = Arc::clone(&health_interval_sec);
+                let token_fn_p = Arc::clone(&auth_token_fn);
+                let cb_p = Arc::clone(&cb);
+                let client_p = http_client.clone();
+                tokio::spawn(async move {
+                    let mut failures: u32 = 0;
+                    loop {
+                        let override_delay = if failures > 0 { Some(5) } else { None };
+                        if !wait_health_interval(&stopped_p, Some(&done_p), &interval_p, override_delay).await {
+                            break;
+                        }
+                        let public_url = url_p.lock().ok().and_then(|g| g.clone());
+                        let Some(public_url) = public_url else {
+                            continue;
+                        };
+                        let token = token_fn_p();
+                        let remote_status_url = format!("{}/api/status", public_url.trim_end_matches('/'));
+                        match probe_tunnel_status_url(
+                            &client_p,
+                            &remote_status_url,
+                            &token,
+                            Duration::from_secs(10),
+                        )
+                        .await
+                        {
+                            HealthProbeOutcome::Ok => {
+                                failures = 0;
+                            }
+                            HealthProbeOutcome::AuthRejected(code) => {
+                                failures = 0;
+                                cb_p(TunnelCallbackEvent::Log {
+                                    level: "warn".to_string(),
+                                    message: format!(
+                                        "Tunnel health probe got HTTP {code}; check auth token."
+                                    ),
+                                });
+                            }
+                            HealthProbeOutcome::Failed(detail) => {
+                                if stopped_p.load(Ordering::SeqCst) || done_p.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                // Confirm local MCP server is healthy before blaming the tunnel.
+                                let local_url = format!("http://127.0.0.1:{local_port}/api/status");
+                                match probe_tunnel_status_url(
+                                    &client_p,
+                                    &local_url,
+                                    &token,
+                                    Duration::from_secs(4),
+                                )
+                                .await
+                                {
+                                    HealthProbeOutcome::Ok => {
+                                        failures = failures.saturating_add(1);
+                                        if failures < 2 {
+                                            cb_p(TunnelCallbackEvent::Log {
+                                                level: "warn".to_string(),
+                                                message: format!(
+                                                    "Public tunnel probe failed ({detail}); confirming shortly..."
+                                                ),
+                                            });
+                                        } else {
+                                            cb_p(TunnelCallbackEvent::Log {
+                                                level: "warn".to_string(),
+                                                message: format!(
+                                                    "Public link failed health check ({detail}); reconnecting tunnel..."
+                                                ),
+                                            });
+                                            if let Some(pid) = current_child_pid {
+                                                kill_pid_tree(pid);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    HealthProbeOutcome::AuthRejected(_) => {}
+                                    HealthProbeOutcome::Failed(local_err) => {
+                                        cb_p(TunnelCallbackEvent::Log {
+                                            level: "info".to_string(),
+                                            message: format!(
+                                                "Tunnel health probe skipped: local MCP server not responding ({local_err})."
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+            };
+
             let status = child.wait().await;
+            attempt_done.store(true, Ordering::SeqCst);
+            probe_handle.abort();
             if let Ok(mut g) = pid_task.lock() {
                 *g = None;
             }
@@ -801,6 +983,7 @@ pub fn spawn_tailscale_tunnel(
     tailscale_path_setting: Option<String>,
     local_port: u16,
     https_port: u16,
+    health_interval_sec: Arc<AtomicU32>,
     cb: TunnelCallback,
 ) -> ActiveTunnel {
     let stopped = Arc::new(AtomicBool::new(false));
@@ -897,12 +1080,8 @@ pub fn spawn_tailscale_tunnel(
                     url: active_url.clone(),
                 });
 
-                // Periodic health check every 30s
-                while !stopped_task.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    if stopped_task.load(Ordering::SeqCst) {
-                        break;
-                    }
+                // Periodic health check driven by Settings.tunnelHealthIntervalSec (0 = paused)
+                while wait_health_interval(&stopped_task, None, &health_interval_sec, None).await {
                     let st = get_tailscale_status(tailscale_path_setting.as_deref()).await;
                     if stopped_task.load(Ordering::SeqCst) {
                         break;

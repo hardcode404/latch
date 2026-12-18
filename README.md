@@ -19,9 +19,32 @@
 
 ---
 
+## Screenshots
+
+### Night Mode (Workspace, Conversations & Docked Markdown Preview)
+<img src="./images/screenshot_dark.png" alt="Latch Night Mode Workspace" width="100%" />
+
+### Day Mode (Light Theme)
+<img src="./images/screenshot_light.png" alt="Latch Day Mode Workspace" width="100%" />
+
+<details>
+<summary>More screenshots: Archived Conversations &amp; Settings</summary>
+
+#### Archived Conversations &amp; Cross-Instance Restore
+<img src="./images/screenshot_archive.png" alt="Latch Archived Conversations" width="100%" />
+
+#### Settings (Brand Identity, System Instructions, Context &amp; Skills)
+<img src="./images/screenshot_settings.png" alt="Latch Settings" width="100%" />
+
+</details>
+
+---
+
 ## Overview
 
 Latch is a standalone desktop MCP workspace manager built in **Rust** with the OS-native WebView (`wry`/`tao`) — shipping as a single ~9.5 MB portable binary with hardened security defaults, multi-folder workspace isolation, persistent living conversations, encrypted tunnels, and LAN mobile control.
+
+> **Platform Testing Note:** Only the **Windows** version has been tested end-to-end, as the creator mainly uses Windows. macOS and Linux binaries are built via GitHub Actions CI when available and are provided untested/as-is — community testing, bug reports, and PRs for macOS and Linux are welcome.
 
 ---
 
@@ -31,8 +54,8 @@ Latch is a standalone desktop MCP workspace manager built in **Rust** with the O
 - **One Instance, Multiple Folders, Multiple Conversations:** Run separate native MCP servers side-by-side (each with its own local port, Bearer auth token, and tunnel), create instances with multiple folders and a custom name, and work across all attached folders simultaneously (`<folderName>/<path>` and explicit `cwd`/`folder` targeting) so parallel chats never collide. Every folder includes quick **Open Folder**, **Terminal**, **VS Code**, and **Git branch/dirty** indicators.
 - **All Folders Chat Scope & Command Hygiene:** Scope conversations to a single folder or **All Folders**, filter command history per folder, clear exited commands in one click, and automatically reconcile stale/dead commands after PC sleep or hibernation.
 - **Multi-Pin Conversations & Live Agent Activity:** Pin one or multiple active conversations so edits, commands, and plan milestones coming from parallel web chats stay attached to the right thread automatically, with a live header indicator while tools are running.
-- **Docked Markdown Preview, Sidebars & Themes:** Click any conversation, checkpoint, rule, or skill to read formatted Markdown, unified file diffs, or plan checklists in the docked right panel. Toggle the left sidebar (`Ctrl+B`) or right preview panel (`Ctrl+\`) anytime, and switch between true-black **Night Mode**, **Day Mode**, or **Match System**.
-- **Desktop Toast Notifier & Bundled Chrome Extension:** Built-in always-on-top native toast overlay with Web Audio chimes (`127.0.0.1:3789`) and an embedded **Latch Chat Notifier** Chrome extension that syncs automatically to `~/.latch/chrome-extension/` so Gemini, Claude, and ChatGPT approval prompts and finished responses alert you immediately.
+- **Docked Markdown Preview, Sidebars & Themes:** Click any conversation, checkpoint, rule, or skill to read formatted Markdown, unified file diffs, or plan checklists in the docked right panel. Includes a frameless custom titlebar with quick left/right sidebar toggles (`Ctrl+B` / `Ctrl+\`), instant wake when resuming from the system tray, and neutral charcoal **Night Mode**, **Day Mode**, or **Match System**.
+- **Desktop Toast Notifier & Bundled Chrome Extension:** Built-in always-on-top native toast overlay with Web Audio chimes (`127.0.0.1:3789`) — clicking a toast focuses Latch or jumps straight to the matching browser tab — plus an embedded **Latch Chat Notifier** Chrome extension that syncs automatically to `~/.latch/chrome-extension/` so Gemini, Claude, and ChatGPT approval prompts and finished responses alert you immediately.
 
 ### Living Memory, Diffs & Automatic Storage Hygiene
 - **Permanent Living Conversations (`CONV-XXXX`) & Per-Folder Isolation:** Every conversation gets a short Resume ID (e.g., `CONV-E100`) that survives restarts. Multi-folder instances strictly isolate conversations, context meters, commands, and background jobs per folder — even over pooled/stateless HTTP sessions — and report passive `context_budget` telemetry.
@@ -43,7 +66,7 @@ Latch is a standalone desktop MCP workspace manager built in **Rust** with the O
 - **Context Settings (512k Default) & Safer Directory Listing:** Live context meter in the header (`128k / 256k / 512k / 1M / Off`), configurable thresholds, image token estimates, and a per-folder cap on `list_directory` (25 items by default) so asset folders do not flood your chat context.
 
 ### Remote Access, LAN Mobile & Host Controls
-- **Cloudflare Quick Tunnel or Tailscale Funnel:** Use Cloudflare for zero-setup temporary links, or Tailscale Funnel for a permanent URL that stays the same across restarts — plus one-click Tailscale hostname rotation (`latch-xxxxxx`), live auth token rotation, and a weekly security check-in popup.
+- **Cloudflare Quick Tunnel or Tailscale Funnel:** Use Cloudflare for zero-setup temporary links, or Tailscale Funnel for a permanent URL that stays the same across restarts — backed by periodic remote/local health probes with automatic recovery, one-click Tailscale hostname rotation (`latch-xxxxxx`), live auth token rotation, and a weekly security check-in popup.
 - **LAN Mobile Control & Host PC Power Controls:** Optionally serve a password-protected (`scrypt`), mobile-friendly web dashboard on your home Wi-Fi or private Tailscale IP (with virtual-adapter filtering and 30-day automatic sign-in) so you can approve prompts, start/stop instances, rotate tokens, inspect chats/logs, or trigger host PC **Sleep / Hibernate / Shutdown** from desktop or mobile.
 
 ### Rules, Skills, Native CDP Browser & External MCP Hub

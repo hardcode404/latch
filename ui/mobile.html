@@ -5,22 +5,23 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="theme-color" content="#0B0E14" />
+  <meta name="theme-color" content="#111111" />
   <link rel="icon" type="image/png" href="/icon.png" />
   <link rel="apple-touch-icon" href="/icon.png" />
   <title>Latch — Mobile Control</title>
   <style>
     :root {
-      --bg: #0B0E14;
-      --surface: #121722;
-      --surface-2: #181F2E;
-      --border: #252E42;
-      --text: #F1F5F9;
-      --text-2: #CBD5E1;
-      --muted: #8B97B1;
-      --accent: #6366F1;
-      --accent-soft: rgba(99, 102, 241, 0.14);
-      --accent-border: rgba(99, 102, 241, 0.36);
+      --bg: #111111;
+      --surface: #181818;
+      --surface-2: #242424;
+      --border: rgba(255, 255, 255, 0.10);
+      --text: #ececec;
+      --text-2: #b4b4b4;
+      --muted: #848484;
+      --accent: #3b82f6;
+      --accent-fg: #ffffff;
+      --accent-soft: rgba(59, 130, 246, 0.14);
+      --accent-border: rgba(59, 130, 246, 0.40);
       --green: #10B981;
       --green-soft: rgba(16, 185, 129, 0.14);
       --green-border: rgba(16, 185, 129, 0.35);
@@ -42,9 +43,10 @@
       --text: #0F172A;
       --text-2: #334155;
       --muted: #64748B;
-      --accent: #4F46E5;
-      --accent-soft: rgba(79, 70, 229, 0.1);
-      --accent-border: rgba(79, 70, 229, 0.3);
+      --accent: #2563eb;
+      --accent-fg: #ffffff;
+      --accent-soft: rgba(37, 99, 235, 0.10);
+      --accent-border: rgba(37, 99, 235, 0.34);
       --green: #059669;
       --green-soft: rgba(5, 150, 105, 0.1);
       --green-border: rgba(5, 150, 105, 0.3);
@@ -162,7 +164,7 @@
     .btn:disabled { opacity: 0.45; pointer-events: none; }
     .btn-block { width: 100%; }
     .btn-sm { min-height: 36px; padding: 0 11px; font-size: 12.5px; border-radius: 8px; }
-    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-primary { background: var(--accent); color: var(--accent-fg); }
     .btn-secondary { background: var(--surface-2); color: var(--text); border-color: var(--border); }
     .btn-green { background: var(--green); color: #fff; }
     .btn-amber { background: var(--amber-soft); color: var(--amber); border-color: var(--amber-border); }
@@ -824,7 +826,7 @@
       const resolved = theme === 'light' ? 'light' : 'dark';
       document.documentElement.dataset.theme = resolved;
       const meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.setAttribute('content', resolved === 'light' ? '#F4F6FA' : '#0B0E14');
+      if (meta) meta.setAttribute('content', resolved === 'light' ? '#F4F6FA' : '#111111');
       try { localStorage.setItem('latch_mobile_theme', resolved); } catch (e) {}
     }
 

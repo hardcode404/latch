@@ -63,6 +63,7 @@ pub fn sanitize_browser_process(raw: &str) -> String {
 pub enum NotifierUiCommand {
     ShowToast(Box<ToastPayload>),
     DismissToast(String),
+    FocusMainWindow,
     FocusInternalApproval {
         instance_id: String,
         approval_id: String,
@@ -112,6 +113,8 @@ pub struct NotifyRequest {
     #[serde(default)]
     pub approval_id: Option<String>,
     #[serde(default)]
+    pub focus_main_window: Option<bool>,
+    #[serde(default)]
     pub force: Option<bool>,
 }
 
@@ -138,6 +141,7 @@ struct ToastRecord {
     tab_title: String,
     browser_process: String,
     has_tab_target: bool,
+    focus_main_window: bool,
     instance_id: String,
     approval_id: String,
     approval_key: String,
@@ -381,6 +385,7 @@ impl NotifierHandle {
         let browser_process =
             sanitize_browser_process(req.browser_process.as_deref().unwrap_or("chrome"));
         let has_tab_target = req.has_tab_target.unwrap_or(false);
+        let focus_main_window = req.focus_main_window.unwrap_or(false);
 
         // Atomically check `event_id` deduplication and insert the new record under a single lock
         // so concurrent HTTP `/notify` requests with the same `eventId` never race.
@@ -439,6 +444,7 @@ impl NotifierHandle {
                 tab_title,
                 browser_process,
                 has_tab_target,
+                focus_main_window,
                 instance_id,
                 approval_id,
                 approval_key: approval_key.clone(),
@@ -616,6 +622,8 @@ impl NotifierHandle {
                     tab_title: rec.tab_title.clone(),
                     platform: rec.platform.clone(),
                 })
+            } else if rec.focus_main_window {
+                Some(NotifierUiCommand::FocusMainWindow)
             } else {
                 None
             }
@@ -1303,6 +1311,25 @@ mod tests {
                     } if instance_id == "inst-42" && approval_id == "apr-9"
                 )),
                 "internal-approval click should emit FocusInternalApproval"
+            );
+        }
+
+        // 2b. Test/app toast with focus_main_window -> FocusMainWindow
+        let m_res = notifier.notify(NotifyRequest {
+            event_id: Some("evt-main-1".to_string()),
+            kind: Some("approval".to_string()),
+            focus_main_window: Some(true),
+            force: Some(true),
+            ..NotifyRequest::default()
+        });
+        let m_id = m_res["id"].as_str().unwrap().to_string();
+        notifier.handle_clicked(&m_id);
+        {
+            let list = cmds.lock().unwrap();
+            assert!(
+                list.iter()
+                    .any(|c| matches!(c, NotifierUiCommand::FocusMainWindow)),
+                "focus_main_window toast click should emit FocusMainWindow"
             );
         }
 

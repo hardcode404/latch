@@ -7,6 +7,10 @@ mod imp {
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0,
     };
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+    };
     use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
     use windows_sys::Win32::System::Threading::{
         AttachThreadInput, CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentProcessId,
@@ -18,9 +22,55 @@ mod imp {
         GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
         IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
         ShowWindow, SystemParametersInfoW, ASFW_ANY, GWL_EXSTYLE, HWND_TOPMOST, SPI_GETWORKAREA,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-        SW_RESTORE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_HIDE, SW_RESTORE, SW_SHOW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST,
     };
+
+    /// Style the Windows 11 frameless main window border in neutral gray (matching muted font color)
+    /// and paint the 1px DWM non-client top inset with the titlebar background color so the
+    /// Windows system accent color never bleeds onto the top edge.
+    pub fn configure_main_window_chrome(hwnd_raw: isize, is_dark: bool) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        // COLORREF is 0x00BBGGRR:
+        // Dark:  border #505050 (disabled font gray), caption #181818 (--titlebar-bg)
+        // Light: border #B0B0B0 (disabled font gray), caption #F3F3F3 (--titlebar-bg)
+        let border_color: u32 = if is_dark { 0x0050_5050 } else { 0x00B0_B0B0 };
+        let caption_color: u32 = if is_dark { 0x0018_1818 } else { 0x00F3_F3F3 };
+        let dark_val: i32 = if is_dark { 1 } else { 0 };
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                (&dark_val as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR as u32,
+                (&caption_color as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                (&border_color as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
 
     /// Configure a Win32 HWND as a non-focus-stealing, taskbar-hidden, always-on-top toast overlay.
     pub fn configure_toast_window(hwnd_raw: isize) {
@@ -400,13 +450,7 @@ mod imp {
                 (&mut search as *mut AppWindowSearch) as LPARAM,
             );
             if !search.found.is_null() {
-                let target = search.found;
-                AllowSetForegroundWindow(ASFW_ANY);
-                if IsIconic(target) != 0 {
-                    ShowWindow(target, SW_RESTORE);
-                }
-                BringWindowToTop(target);
-                SetForegroundWindow(target);
+                bring_window_to_front(search.found as isize);
             }
         }
     }
@@ -419,9 +463,34 @@ mod imp {
             AllowSetForegroundWindow(ASFW_ANY);
             if IsIconic(target) != 0 {
                 ShowWindow(target, SW_RESTORE);
+            } else if IsWindowVisible(target) == 0 {
+                ShowWindow(target, SW_SHOW);
+            }
+            let cur_tid = GetCurrentThreadId();
+            let fg = GetForegroundWindow();
+            let mut fg_pid = 0u32;
+            let fg_tid = if !fg.is_null() {
+                GetWindowThreadProcessId(fg, &mut fg_pid)
+            } else {
+                0
+            };
+            let mut target_pid = 0u32;
+            let target_tid = GetWindowThreadProcessId(target, &mut target_pid);
+
+            if fg_tid != 0 && fg_tid != cur_tid {
+                AttachThreadInput(cur_tid, fg_tid, 1);
+            }
+            if target_tid != 0 && target_tid != cur_tid {
+                AttachThreadInput(cur_tid, target_tid, 1);
             }
             BringWindowToTop(target);
             SetForegroundWindow(target);
+            if target_tid != 0 && target_tid != cur_tid {
+                AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if fg_tid != 0 && fg_tid != cur_tid {
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
         }
     }
 
@@ -493,6 +562,7 @@ mod imp {
         Some(SingleInstanceGuard { lock_path })
     }
 
+    pub fn configure_main_window_chrome(_hwnd_raw: isize, _is_dark: bool) {}
     pub fn configure_toast_window(_hwnd_raw: isize) {}
     pub fn position_toast_bottom_right(
         _hwnd_raw: isize,
@@ -553,9 +623,9 @@ mod imp {
 }
 
 pub use imp::{
-    acquire_single_instance, bring_window_to_front, configure_toast_window, focus_browser_window,
-    hide_toast_window, position_toast_bottom_right, primary_work_area, trim_process_working_set,
-    SingleInstanceGuard,
+    acquire_single_instance, bring_window_to_front, configure_main_window_chrome,
+    configure_toast_window, focus_browser_window, hide_toast_window, position_toast_bottom_right,
+    primary_work_area, trim_process_working_set, SingleInstanceGuard,
 };
 
 #[cfg(all(test, target_os = "windows"))]

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{Icon, Window, WindowBuilder};
+use tao::window::{Icon, ResizeDirection, Window, WindowBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use latch_core::{
@@ -84,7 +84,6 @@ enum AppEvent {
     TrayClick,
     TrayMenu(MenuId),
     SendDemoToast,
-    ToastIdleExpire(u64),
     WebViewProcessFailed {
         is_main: bool,
         kind: WebViewFailureKind,
@@ -173,11 +172,28 @@ impl SmokeTracker {
 }
 
 struct TrayBundle {
-    _tray: TrayIcon,
+    tray: TrayIcon,
+    item_show: MenuItem,
+    item_quit: MenuItem,
     id_show: MenuId,
     id_toast: MenuId,
     id_unload: MenuId,
     id_quit: MenuId,
+}
+
+impl TrayBundle {
+    fn update_branding(&self, brand_title: &str) {
+        let brand = if brand_title.trim().is_empty() {
+            "Latch"
+        } else {
+            brand_title.trim()
+        };
+        self.item_show.set_text(format!("Show {brand}"));
+        self.item_quit.set_text(format!("Quit {brand}"));
+        let _ = self
+            .tray
+            .set_tooltip(Some(format!("{brand} — Workspace Manager")));
+    }
 }
 
 fn load_window_icon(assets: &AssetResolver) -> Option<Icon> {
@@ -203,13 +219,18 @@ fn default_brand_icon_data_uri(assets: &AssetResolver) -> String {
 }
 
 fn create_tray(assets: &AssetResolver, brand_title: &str) -> Option<TrayBundle> {
+    let brand = if brand_title.trim().is_empty() {
+        "Latch"
+    } else {
+        brand_title.trim()
+    };
     let icon = load_tray_icon(assets)?;
     let menu = Menu::new();
-    let item_show = MenuItem::new(format!("Show {brand_title}"), true, None);
+    let item_show = MenuItem::new(format!("Show {brand}"), true, None);
     let item_toast = MenuItem::new("Send Test Toast", true, None);
-    let item_unload = MenuItem::new("Minimize to Tray (Free Dashboard RAM)", true, None);
+    let item_unload = MenuItem::new("Unload Dashboard (Free RAM)", true, None);
     let sep = PredefinedMenuItem::separator();
-    let item_quit = MenuItem::new(format!("Quit {brand_title}"), true, None);
+    let item_quit = MenuItem::new(format!("Quit {brand}"), true, None);
 
     let id_show = item_show.id().clone();
     let id_toast = item_toast.id().clone();
@@ -225,13 +246,15 @@ fn create_tray(assets: &AssetResolver, brand_title: &str) -> Option<TrayBundle> 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
-        .with_tooltip(format!("{brand_title} — Multi-Instance MCP Manager"))
+        .with_tooltip(format!("{brand} — Workspace Manager"))
         .with_icon(icon)
         .build()
         .ok()?;
 
     Some(TrayBundle {
-        _tray: tray,
+        tray,
+        item_show,
+        item_quit,
         id_show,
         id_toast,
         id_unload,
@@ -524,27 +547,26 @@ fn attach_webview_process_failed_handler(
 }
 
 #[cfg(target_os = "windows")]
-fn refresh_webview_compositor(webview: &WebView, active: bool, force_rebind: bool) {
+fn refresh_webview_compositor(webview: &WebView, force_rebind: bool, move_focus: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
     use wry::{MemoryUsageLevel, WebViewExtWindows};
-    let _ = webview.set_memory_usage_level(if active {
-        MemoryUsageLevel::Normal
-    } else {
-        MemoryUsageLevel::Low
-    });
-    if active {
-        let ctrl = webview.controller();
-        unsafe {
-            if force_rebind {
-                let _ = ctrl.SetIsVisible(false);
-            }
-            let _ = ctrl.SetIsVisible(true);
-            let _ = ctrl.NotifyParentWindowPositionChanged();
+    // Keep WebView2 at Normal memory usage so resuming from tray/minimize is instantaneous.
+    let _ = webview.set_memory_usage_level(MemoryUsageLevel::Normal);
+    let ctrl = webview.controller();
+    unsafe {
+        if force_rebind {
+            let _ = ctrl.SetIsVisible(false);
+        }
+        let _ = ctrl.SetIsVisible(true);
+        let _ = ctrl.NotifyParentWindowPositionChanged();
+        if move_focus {
+            let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn refresh_webview_compositor(_webview: &WebView, _active: bool, _force_rebind: bool) {}
+fn refresh_webview_compositor(_webview: &WebView, _force_rebind: bool, _move_focus: bool) {}
 
 fn build_main_window_and_webview(
     event_loop: &tao::event_loop::EventLoopWindowTarget<AppEvent>,
@@ -558,22 +580,31 @@ fn build_main_window_and_webview(
     let title = format!("{} — Workspace Manager", settings.brand_title);
     let is_light = core.resolved_theme() == "light";
     let bg_rgba = if is_light {
-        (245, 247, 250, 255)
+        (243, 243, 243, 255)
     } else {
-        (11, 14, 20, 255)
+        (24, 24, 24, 255)
     };
 
     let mut wb = WindowBuilder::new()
         .with_title(title)
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
         .with_min_inner_size(LogicalSize::new(960.0, 640.0))
+        .with_decorations(false)
         .with_visible(visible);
+
+    #[cfg(target_os = "windows")]
+    {
+        wb = wb.with_undecorated_shadow(true);
+    }
 
     if let Some(icon) = load_window_icon(&assets) {
         wb = wb.with_window_icon(Some(icon));
     }
 
     let window = wb.build(event_loop).expect("failed to build main window");
+
+    #[cfg(target_os = "windows")]
+    win32_overlay::configure_main_window_chrome(window.hwnd(), !is_light);
 
     let proxy_for_ipc = proxy.clone();
     let webview = WebViewBuilder::new_with_web_context(web_context)
@@ -604,7 +635,7 @@ fn configure_lean_webview_env() {
     if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
         std::env::set_var(
             "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-            "--disable-background-networking --disable-extensions --disable-sync --disable-translate --disable-default-apps --disable-component-update --disable-features=msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --js-flags=--max-old-space-size=192",
+            "--disable-background-networking --disable-extensions --disable-sync --disable-translate --disable-default-apps --disable-component-update --disable-features=msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --js-flags=--max-old-space-size=384",
         );
     }
 }
@@ -864,12 +895,13 @@ fn main() {
     instance_manager.set_notifier(notifier.clone());
     let mut notifier_shutdown = Some(notifier_shutdown);
 
-    let tray_bundle = if smoke_test {
-        None
+    let initial_settings = instance_manager.get_settings_struct();
+    let mut tray_bundle = if !smoke_test && (start_in_tray || initial_settings.minimize_to_tray) {
+        create_tray(&assets, &initial_settings.brand_title)
     } else {
-        create_tray(&assets, &instance_manager.get_settings_struct().brand_title)
+        None
     };
-    if tray_bundle.is_some() {
+    if !smoke_test {
         let p_tray = proxy.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             if let TrayIconEvent::Click {
@@ -927,10 +959,10 @@ fn main() {
     let mut main_booted = false;
     let mut main_list_req_id: Option<u64> = None;
     let mut main_was_minimized = false;
+    let mut main_was_maximized = false;
     let mut main_recovery = RecoveryLimiter::new();
     let mut pending_focus_instance: Option<(String, String)> = None;
     let mut toast_ready = false;
-    let mut toast_idle_gen: u64 = 0;
     let mut pending_toasts: Vec<ToastPayload> = Vec::new();
     let mut smoke = SmokeTracker {
         enabled: smoke_test,
@@ -940,6 +972,29 @@ fn main() {
 
     if !no_auto_resume && !smoke_test {
         instance_manager.start_all_on_boot();
+    }
+
+    // Reconcile running commands after OS sleep/hibernate so dead child processes don't stay stuck as "running".
+    if !smoke_test {
+        let mgr_wake = instance_manager.clone();
+        rt.spawn(async move {
+            let mut last_wall = std::time::SystemTime::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let now_wall = std::time::SystemTime::now();
+                let jumped = now_wall
+                    .duration_since(last_wall)
+                    .map(|d| d >= Duration::from_secs(15))
+                    .unwrap_or(false);
+                last_wall = now_wall;
+                if jumped {
+                    mgr_wake.reconcile_commands(None);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    mgr_wake.reconcile_commands(None);
+                    last_wall = std::time::SystemTime::now();
+                }
+            }
+        });
     }
 
     if demo_toast {
@@ -975,10 +1030,10 @@ fn main() {
                 *main_was_minimized = false;
                 win.set_minimized(false);
                 win.set_visible(true);
-                win.set_focus();
-                refresh_webview_compositor(wv, true, false);
                 #[cfg(target_os = "windows")]
                 win32_overlay::bring_window_to_front(win.hwnd());
+                win.set_focus();
+                refresh_webview_compositor(wv, false, true);
             } else {
                 *main_booted = false;
                 *main_list_req_id = None;
@@ -992,10 +1047,11 @@ fn main() {
                     core,
                     true,
                 ));
-                if let Some((win, _)) = main_slot.as_ref() {
-                    win.set_focus();
+                if let Some((win, wv)) = main_slot.as_ref() {
                     #[cfg(target_os = "windows")]
                     win32_overlay::bring_window_to_front(win.hwnd());
+                    win.set_focus();
+                    refresh_webview_compositor(wv, false, true);
                 }
             }
         };
@@ -1012,11 +1068,9 @@ fn main() {
         let dispatch_show_toast = |payload: ToastPayload,
                                    toast_slot: &mut Option<(Window, WebView)>,
                                    toast_ready: &mut bool,
-                                   toast_idle_gen: &mut u64,
                                    pending_toasts: &mut Vec<ToastPayload>,
                                    web_context: &mut Option<WebContext>,
                                    core: &CoreState| {
-            *toast_idle_gen = toast_idle_gen.wrapping_add(1);
             if toast_slot.is_none() {
                 let ctx = ensure_web_context(web_context, &data_dir);
                 *toast_slot = Some(build_toast_window_and_webview(
@@ -1099,25 +1153,26 @@ fn main() {
                     .map(|(w, _)| w.id() == window_id)
                     .unwrap_or(false);
                 if is_main {
-                    if !is_quitting
-                        && tray_bundle.is_some()
-                        && instance_manager.get_settings_struct().minimize_to_tray
-                    {
-                        main_slot = None;
-                        main_booted = false;
-                        main_list_req_id = None;
-                        main_was_minimized = false;
-                        release_idle_web_context(&main_slot, &toast_slot, &mut web_context);
-                    } else {
-                        is_quitting = true;
-                        main_slot = None;
-                        main_booted = false;
-                        main_list_req_id = None;
-                        main_was_minimized = false;
-                        toast_slot = None;
-                        web_context = None;
-                        shutdown_and_exit(&mut notifier_shutdown, control_flow);
+                    let s = instance_manager.get_settings_struct();
+                    if !is_quitting && s.minimize_to_tray {
+                        if tray_bundle.is_none() && !smoke.enabled {
+                            tray_bundle = create_tray(&assets, &s.brand_title);
+                        }
+                        if tray_bundle.is_some() {
+                            if let Some((win, _)) = main_slot.as_ref() {
+                                win.set_visible(false);
+                            }
+                            return;
+                        }
                     }
+                    is_quitting = true;
+                    main_slot = None;
+                    main_booted = false;
+                    main_list_req_id = None;
+                    main_was_minimized = false;
+                    toast_slot = None;
+                    web_context = None;
+                    shutdown_and_exit(&mut notifier_shutdown, control_flow);
                 }
             }
             Event::WindowEvent {
@@ -1127,12 +1182,16 @@ fn main() {
             } => {
                 if let Some((win, wv)) = main_slot.as_ref() {
                     if win.id() == window_id {
+                        let is_max = win.is_maximized();
+                        if is_max != main_was_maximized {
+                            main_was_maximized = is_max;
+                            send_main_event(wv, "latch:window-state", json!({ "maximized": is_max }));
+                        }
                         if win.is_minimized() || (size.width == 0 && size.height == 0) {
                             main_was_minimized = true;
-                            refresh_webview_compositor(wv, false, false);
                         } else if main_was_minimized {
                             main_was_minimized = false;
-                            refresh_webview_compositor(wv, true, false);
+                            refresh_webview_compositor(wv, false, true);
                         }
                     }
                 }
@@ -1145,7 +1204,7 @@ fn main() {
                 if let Some((win, wv)) = main_slot.as_ref() {
                     if win.id() == window_id {
                         main_was_minimized = false;
-                        refresh_webview_compositor(wv, true, false);
+                        refresh_webview_compositor(wv, false, false);
                     }
                 }
             }
@@ -1249,7 +1308,7 @@ fn main() {
                         if is_main {
                             if let Some((win, wv)) = main_slot.as_ref() {
                                 if !win.is_minimized() {
-                                    refresh_webview_compositor(wv, true, true);
+                                    refresh_webview_compositor(wv, true, false);
                                 }
                             }
                         }
@@ -1278,15 +1337,23 @@ fn main() {
                             &core,
                         );
                     } else if menu_id == tb.id_toast {
+                        let brand = instance_manager.get_settings_struct().brand_title;
+                        let brand_clean = if brand.trim().is_empty() {
+                            "Latch".to_string()
+                        } else {
+                            brand
+                        };
                         let _ = notifier.notify(NotifyRequest {
                             kind: Some("approval".to_string()),
-                            platform: Some("Latch".to_string()),
+                            platform: Some(brand_clean.clone()),
                             badge: Some("APPROVAL".to_string()),
                             title: Some("Approval Needed Preview".to_string()),
                             message: Some(
                                 "Desktop toast notification preview (port 3789)."
                                     .to_string(),
                             ),
+                            cta_text: Some(format!("Click to focus {brand_clean}")),
+                            focus_main_window: Some(true),
                             force: Some(true),
                             ..NotifyRequest::default()
                         });
@@ -1308,24 +1375,25 @@ fn main() {
                     }
                 }
             }
-            Event::UserEvent(AppEvent::ToastIdleExpire(gen)) => {
-                if !smoke.enabled && gen == toast_idle_gen && pending_toasts.is_empty() {
-                    toast_slot = None;
-                    toast_ready = false;
-                    release_idle_web_context(&main_slot, &toast_slot, &mut web_context);
-                }
-            }
             Event::UserEvent(AppEvent::SendDemoToast) => {
+                let brand = instance_manager.get_settings_struct().brand_title;
+                let brand_clean = if brand.trim().is_empty() {
+                    "Latch".to_string()
+                } else {
+                    brand
+                };
                 let _ = notifier.notify(NotifyRequest {
                     kind: Some("approval".to_string()),
-                    platform: Some("Latch".to_string()),
+                    platform: Some(brand_clean.clone()),
                     badge: Some("APPROVAL".to_string()),
                     title: Some("Approval Needed Preview".to_string()),
                     message: Some(
                         "Desktop notification preview served via Latch port-3789 notifier."
                             .to_string(),
                     ),
+                    cta_text: Some(format!("Click to focus {brand_clean}")),
                     sound_enabled: Some(true),
+                    focus_main_window: Some(true),
                     force: Some(true),
                     ..NotifyRequest::default()
                 });
@@ -1392,7 +1460,6 @@ fn main() {
                         *payload,
                         &mut toast_slot,
                         &mut toast_ready,
-                        &mut toast_idle_gen,
                         &mut pending_toasts,
                         &mut web_context,
                         &core,
@@ -1406,6 +1473,16 @@ fn main() {
                     } else {
                         pending_toasts.retain(|p| p.id != id);
                     }
+                }
+                NotifierUiCommand::FocusMainWindow => {
+                    ensure_main_visible(
+                        &mut main_slot,
+                        &mut main_booted,
+                        &mut main_list_req_id,
+                        &mut main_was_minimized,
+                        &mut web_context,
+                        &core,
+                    );
                 }
                 NotifierUiCommand::FocusInternalApproval {
                     instance_id,
@@ -1457,6 +1534,97 @@ fn main() {
                 if try_spawn_dialog_channel(&req, &proxy) {
                     return;
                 }
+                match req.channel.as_str() {
+                    "latch:window-minimize" => {
+                        if let Some((win, wv)) = main_slot.as_ref() {
+                            win.set_minimized(true);
+                            let resp = json!({ "id": req.id, "ok": true, "result": true });
+                            eval_json_call(wv, "__latchResolve", &resp);
+                        }
+                        return;
+                    }
+                    "latch:window-toggle-maximize" => {
+                        if let Some((win, wv)) = main_slot.as_ref() {
+                            let next = !win.is_maximized();
+                            win.set_maximized(next);
+                            main_was_maximized = next;
+                            let resp = json!({ "id": req.id, "ok": true, "result": { "maximized": next } });
+                            eval_json_call(wv, "__latchResolve", &resp);
+                            send_main_event(wv, "latch:window-state", json!({ "maximized": next }));
+                        }
+                        return;
+                    }
+                    "latch:window-get-state" => {
+                        if let Some((win, wv)) = main_slot.as_ref() {
+                            let is_max = win.is_maximized();
+                            main_was_maximized = is_max;
+                            let resp = json!({ "id": req.id, "ok": true, "result": { "maximized": is_max } });
+                            eval_json_call(wv, "__latchResolve", &resp);
+                        }
+                        return;
+                    }
+                    "latch:window-start-drag" => {
+                        if let Some((win, wv)) = main_slot.as_ref() {
+                            let _ = win.drag_window();
+                            let resp = json!({ "id": req.id, "ok": true, "result": true });
+                            eval_json_call(wv, "__latchResolve", &resp);
+                        }
+                        return;
+                    }
+                    "latch:window-start-resize" => {
+                        if let Some((win, wv)) = main_slot.as_ref() {
+                            let dir_str = req
+                                .args
+                                .first()
+                                .and_then(Value::as_str)
+                                .unwrap_or("n");
+                            let dir = match dir_str {
+                                "n" => Some(ResizeDirection::North),
+                                "s" => Some(ResizeDirection::South),
+                                "e" => Some(ResizeDirection::East),
+                                "w" => Some(ResizeDirection::West),
+                                "ne" => Some(ResizeDirection::NorthEast),
+                                "nw" => Some(ResizeDirection::NorthWest),
+                                "se" => Some(ResizeDirection::SouthEast),
+                                "sw" => Some(ResizeDirection::SouthWest),
+                                _ => None,
+                            };
+                            if let Some(d) = dir {
+                                let _ = win.drag_resize_window(d);
+                            }
+                            let resp = json!({ "id": req.id, "ok": true, "result": true });
+                            eval_json_call(wv, "__latchResolve", &resp);
+                        }
+                        return;
+                    }
+                    "latch:window-close" => {
+                        let s = instance_manager.get_settings_struct();
+                        if !is_quitting && s.minimize_to_tray {
+                            if tray_bundle.is_none() && !smoke.enabled {
+                                tray_bundle = create_tray(&assets, &s.brand_title);
+                            }
+                            if tray_bundle.is_some() {
+                                if let Some((win, wv)) = main_slot.as_ref() {
+                                    let resp = json!({ "id": req.id, "ok": true, "result": true });
+                                    eval_json_call(wv, "__latchResolve", &resp);
+                                    win.set_visible(false);
+                                }
+                                return;
+                            }
+                        }
+                        is_quitting = true;
+                        main_slot = None;
+                        main_booted = false;
+                        main_list_req_id = None;
+                        main_was_minimized = false;
+                        main_was_maximized = false;
+                        toast_slot = None;
+                        web_context = None;
+                        shutdown_and_exit(&mut notifier_shutdown, control_flow);
+                        return;
+                    }
+                    _ => {}
+                }
                 let core_clone = core.clone();
                 let proxy_clone = proxy.clone();
                 rt.spawn(async move {
@@ -1486,10 +1654,46 @@ fn main() {
                 }
                 match outcome.action {
                     CoreAction::None | CoreAction::SetZoom(_) => {}
-                    CoreAction::ThemeChanged(theme) => {
-                        if toast_ready {
-                            if let Some((_, toast_webview)) = toast_slot.as_ref() {
-                                send_toast_event(toast_webview, "toast:theme", json!(theme));
+                    CoreAction::SettingsUpdated {
+                        theme,
+                        theme_changed,
+                        brand_title,
+                        minimize_to_tray,
+                    } => {
+                        if let Some((win, _)) = main_slot.as_ref() {
+                            win.set_title(&format!("{brand_title} — Workspace Manager"));
+                        }
+                        if !smoke.enabled {
+                            if minimize_to_tray {
+                                if let Some(tb) = tray_bundle.as_ref() {
+                                    tb.update_branding(&brand_title);
+                                } else {
+                                    tray_bundle = create_tray(&assets, &brand_title);
+                                }
+                            } else {
+                                let main_visible = main_slot
+                                    .as_ref()
+                                    .map(|(w, _)| w.is_visible())
+                                    .unwrap_or(false);
+                                if main_visible {
+                                    tray_bundle = None;
+                                } else if let Some(tb) = tray_bundle.as_ref() {
+                                    tb.update_branding(&brand_title);
+                                }
+                            }
+                        }
+                        if theme_changed {
+                            #[cfg(target_os = "windows")]
+                            if let Some((win, _)) = main_slot.as_ref() {
+                                win32_overlay::configure_main_window_chrome(
+                                    win.hwnd(),
+                                    theme != "light",
+                                );
+                            }
+                            if toast_ready {
+                                if let Some((_, toast_webview)) = toast_slot.as_ref() {
+                                    send_toast_event(toast_webview, "toast:theme", json!(theme));
+                                }
                             }
                         }
                     }
@@ -1498,7 +1702,6 @@ fn main() {
                             *payload,
                             &mut toast_slot,
                             &mut toast_ready,
-                            &mut toast_idle_gen,
                             &mut pending_toasts,
                             &mut web_context,
                             &core,
@@ -1553,17 +1756,6 @@ fn main() {
                             smoke.toast_dpr = dpr.unwrap_or(0.0);
                             smoke.toast_inner_width = inner_width.unwrap_or(0.0);
                             smoke.toast_inner_height = inner_height.unwrap_or(0.0);
-                        }
-                        if height <= 0.0 && !smoke.enabled {
-                            toast_idle_gen = toast_idle_gen.wrapping_add(1);
-                            let gen = toast_idle_gen;
-                            let p = proxy.clone();
-                            rt.spawn(async move {
-                                tokio::time::sleep(Duration::from_secs(15)).await;
-                                let _ = p.send_event(AppEvent::ToastIdleExpire(gen));
-                            });
-                        } else if height > 0.0 {
-                            toast_idle_gen = toast_idle_gen.wrapping_add(1);
                         }
                         if let Some((toast_window, _)) = toast_slot.as_ref() {
                             #[cfg(target_os = "windows")]

@@ -93,6 +93,12 @@
       invoke('latch:set-zoom-factor', clamped).catch(() => {});
       return clamped;
     },
+    windowMinimize: () => invoke('latch:window-minimize'),
+    windowToggleMaximize: () => invoke('latch:window-toggle-maximize'),
+    windowClose: () => invoke('latch:window-close'),
+    windowStartDrag: () => invoke('latch:window-start-drag'),
+    windowStartResize: (direction) => invoke('latch:window-start-resize', direction),
+    windowGetState: () => invoke('latch:window-get-state'),
     listInstances: () => invoke('latch:list'),
     pickFolder: () => invoke('latch:pick-folder'),
     pickFolders: () => invoke('latch:pick-folders'),
@@ -190,6 +196,7 @@
     onArchiveUpdated: (cb) => subscribe('latch:archive-updated', cb),
     onLinkRegenerated: (cb) => subscribe('latch:link-regenerated', cb),
     onGlobalStatus: (cb) => subscribe('latch:global-status', cb),
-    onFocusInstance: (cb) => subscribe('latch:focus-instance', cb)
+    onFocusInstance: (cb) => subscribe('latch:focus-instance', cb),
+    onWindowState: (cb) => subscribe('latch:window-state', cb)
   };
 })();
