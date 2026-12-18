@@ -11,6 +11,11 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{mpsc, oneshot};
+use latch_mcp::intel::{
+    enforce_snapshot_budget, prune_orphan_snapshots, MAX_CONV_SNAPSHOT_BYTES,
+    MAX_TOTAL_SNAPSHOT_BYTES,
+};
+use latch_mcp::sandbox::{prune_trash_dir, TRASH_MAX_AGE_MS, TRASH_MAX_BYTES};
 use latch_protocol::AppSettings;
 
 use crate::lan_server::hash_password;
@@ -18,9 +23,11 @@ use crate::notifier::{NotifierHandle, NotifyRequest};
 use crate::storage::{
     collect_checkpoints_for_folder, delete_checkpoint_file, delete_conversation_snapshots,
     discover_project_rules, discover_skills, find_free_port, generate_auth_token,
-    generate_conversation_id, generate_uuid_v4, get_checkpoint_detail, is_port_available,
-    load_step_snapshot, read_skill_detail, resolve_latch_home, resolve_path_string,
-    sanitize_instance_name, save_checkpoint_content, save_project_rule_file, unix_ms,
+    generate_conversation_id, generate_uuid_v4, get_cached_folder_git,
+    get_cached_folder_git_map, get_checkpoint_detail, is_port_available, load_step_snapshot,
+    read_skill_detail, refresh_folder_git_cache, resolve_latch_home, resolve_path_string,
+    sanitize_instance_name, save_checkpoint_content, save_project_rule_file,
+    save_slim_step_snapshot, unix_ms,
 };
 use crate::tunnels::{
     build_tailscale_public_url, ensure_cloudflared_binary, get_tailscale_status,
@@ -30,7 +37,19 @@ use crate::tunnels::{
 
 const CMD_INLINE_OUTPUT_LIMIT: usize = 8192;
 const CMD_MAX_OUTPUT_CHARS: usize = 60_000;
+const MAX_EXITED_COMMANDS: usize = 50;
 const MAX_HISTORY_ENTRIES: usize = 300;
+const ORPHAN_SNAPSHOT_GRACE_MS: u64 = 10 * 60 * 1000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StorageHygieneReport {
+    pub orphan_snapshot_dirs_removed: usize,
+    pub orphan_snapshot_bytes_freed: u64,
+    pub budget_snapshot_files_removed: usize,
+    pub budget_snapshot_bytes_freed: u64,
+    pub trash_entries_removed: usize,
+    pub trash_bytes_freed: u64,
+}
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -245,9 +264,9 @@ impl InstanceManager {
         let tunnels_on = !cfg!(test)
             && std::env::var("LATCH_NO_TUNNELS").ok().as_deref() != Some("1");
 
-        Self {
+        let mgr = Self {
             inner: Arc::new(InstanceManagerInner {
-                rt_handle,
+                rt_handle: rt_handle.clone(),
                 latch_home: home,
                 context_store_dir,
                 cloudflared_bin_dir,
@@ -265,6 +284,56 @@ impl InstanceManager {
                     is_shutting_down: false,
                 }),
             }),
+        };
+
+        // Non-blocking startup storage hygiene: prune orphan snapshots, enforce global snapshot
+        // budget, and prune expired/oversized trash even when no MCP instance is running.
+        if !cfg!(test) {
+            let mgr_hygiene = mgr.clone();
+            rt_handle.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let shutting_down = mgr_hygiene
+                    .inner
+                    .state
+                    .lock()
+                    .map(|st| st.is_shutting_down)
+                    .unwrap_or(true);
+                if shutting_down {
+                    return;
+                }
+                let _ = tokio::task::spawn_blocking(move || {
+                    mgr_hygiene.run_storage_hygiene(ORPHAN_SNAPSHOT_GRACE_MS)
+                })
+                .await;
+            });
+        }
+
+        mgr
+    }
+
+    pub fn run_storage_hygiene(&self, grace_ms: u64) -> StorageHygieneReport {
+        let active_ids = {
+            let st = self.inner.state.lock().unwrap();
+            collect_active_conversation_ids(&st.instances, None)
+        };
+        let now = unix_ms();
+        let (orphan_dirs, orphan_bytes) =
+            prune_orphan_snapshots(&self.inner.latch_home, &active_ids, now, grace_ms);
+        let (budget_files, budget_bytes, _remaining) = enforce_snapshot_budget(
+            &self.inner.latch_home,
+            "",
+            None,
+            MAX_CONV_SNAPSHOT_BYTES,
+            MAX_TOTAL_SNAPSHOT_BYTES,
+        );
+        let trash = prune_trash_dir(&self.inner.latch_home, now, TRASH_MAX_AGE_MS, TRASH_MAX_BYTES);
+        StorageHygieneReport {
+            orphan_snapshot_dirs_removed: orphan_dirs,
+            orphan_snapshot_bytes_freed: orphan_bytes,
+            budget_snapshot_files_removed: budget_files,
+            budget_snapshot_bytes_freed: budget_bytes,
+            trash_entries_removed: trash.removed_entries,
+            trash_bytes_freed: trash.freed_bytes,
         }
     }
 
@@ -372,7 +441,15 @@ impl InstanceManager {
                     }
                     if let Ok(mut next) = serde_json::from_value::<AppSettings>(cur) {
                         next.ui_scale = next.ui_scale.clamp(80, 135);
+                        next.max_log_lines = next.max_log_lines.clamp(50, 5000);
                         next.brand_icon = sanitize_brand_icon(&next.brand_icon);
+                        let log_cap = next.max_log_lines as usize;
+                        for inst in st.instances.values_mut() {
+                            if inst.logs.len() > log_cap {
+                                let excess = inst.logs.len() - log_cap;
+                                inst.logs.drain(0..excess);
+                            }
+                        }
                         st.settings = next;
                     }
                 }
@@ -456,13 +533,49 @@ impl InstanceManager {
         (self.get_settings_json(), theme_changed)
     }
 
+    fn schedule_git_refresh(&self, targets: Vec<(String, Vec<String>)>) {
+        if cfg!(test) || targets.is_empty() {
+            return;
+        }
+        let mgr = self.clone();
+        self.inner.rt_handle.spawn(async move {
+            let changed_ids = tokio::task::spawn_blocking(move || {
+                let mut changed = Vec::new();
+                for (inst_id, folders) in targets {
+                    if refresh_folder_git_cache(&folders, false) {
+                        changed.push(inst_id);
+                    }
+                }
+                changed
+            })
+            .await
+            .unwrap_or_default();
+
+            for inst_id in changed_ids {
+                if let Some(ser) = mgr.get_instance(&inst_id) {
+                    mgr.emit(CoreEvent::InstanceUpdated(ser));
+                }
+            }
+        });
+    }
+
     pub fn list_instances(&self) -> Vec<Value> {
-        let st = self.inner.state.lock().unwrap();
-        st.instance_order
-            .iter()
-            .filter_map(|id| st.instances.get(id))
-            .map(|inst| serialize_instance(inst, &self.inner.context_store_dir, false))
-            .collect()
+        let (list, git_targets) = {
+            let st = self.inner.state.lock().unwrap();
+            let mut list = Vec::new();
+            let mut targets = Vec::new();
+            for id in &st.instance_order {
+                if let Some(inst) = st.instances.get(id) {
+                    list.push(serialize_instance(inst, &self.inner.context_store_dir, false));
+                    if !inst.config.folders.is_empty() {
+                        targets.push((id.clone(), inst.config.folders.clone()));
+                    }
+                }
+            }
+            (list, targets)
+        };
+        self.schedule_git_refresh(git_targets);
+        list
     }
 
     pub fn get_instance(&self, id: &str) -> Option<Value> {
@@ -1255,7 +1368,27 @@ impl InstanceManager {
             if listening_hint && inst.server_status != "online" {
                 inst.server_status = "online".to_string();
                 inst.send_control(json!({ "type": "snapshot-request" }));
-                let convs: Vec<Value> = inst.conversations.values().cloned().collect();
+                let convs: Vec<Value> = inst
+                    .conversations
+                    .values()
+                    .map(|c| {
+                        let mut out = c.clone();
+                        if let Some(steps) = out
+                            .as_object_mut()
+                            .and_then(|o| o.get_mut("steps"))
+                            .and_then(Value::as_array_mut)
+                        {
+                            for step in steps.iter_mut() {
+                                if let Some(so) = step.as_object_mut() {
+                                    so.remove("diff");
+                                    so.remove("beforeContent");
+                                    so.remove("afterContent");
+                                }
+                            }
+                        }
+                        out
+                    })
+                    .collect();
                 inst.send_control(json!({
                     "type": "hydrate-conversations",
                     "conversations": convs
@@ -1791,6 +1924,7 @@ impl InstanceManager {
                                 "output": ""
                             }),
                         );
+                        prune_exited_commands(inst);
                         emit_state = true;
                     }
                 }
@@ -1841,6 +1975,7 @@ impl InstanceManager {
                             );
                             obj.insert("endTime".to_string(), json!(now));
                         }
+                        prune_exited_commands(inst);
                         emit_state = true;
                     }
                 }
@@ -2020,9 +2155,7 @@ impl InstanceManager {
         let (running_proc, active_tunnel, ser, log_entry) = {
             let mut st = self.inner.state.lock().unwrap();
             let max_logs = st.settings.max_log_lines as usize;
-            let Some(inst) = st.instances.get_mut(id) else {
-                return None;
-            };
+            let inst = st.instances.get_mut(id)?;
             if persist_stopped {
                 inst.config.auto_start = false;
             }
@@ -2070,8 +2203,15 @@ impl InstanceManager {
         let _ = self.stop_instance(id, false).await;
         let removed = {
             let mut st = self.inner.state.lock().unwrap();
-            let existed = st.instances.remove(id).is_some();
-            if existed {
+            let removed_inst = st.instances.remove(id);
+            let existed = removed_inst.is_some();
+            if let Some(inst) = removed_inst {
+                let other_active_ids = collect_active_conversation_ids(&st.instances, None);
+                for conv_id in inst.conversations.keys() {
+                    if !other_active_ids.contains(conv_id) {
+                        delete_conversation_snapshots(&self.inner.latch_home, conv_id);
+                    }
+                }
                 st.instance_order.retain(|x| x != id);
                 save_instances_to_disk(&self.inner.latch_home, &st.instances, &st.instance_order);
                 let _ = fs::remove_file(self.inner.latch_home.join("gui-history").join(format!("{id}.json")));
@@ -2211,9 +2351,7 @@ impl InstanceManager {
         let (ser, log_entry) = {
             let mut st = self.inner.state.lock().unwrap();
             let max_logs = st.settings.max_log_lines as usize;
-            let Some(inst) = st.instances.get_mut(id) else {
-                return None;
-            };
+            let inst = st.instances.get_mut(id)?;
             inst.config.approval_mode = mode.to_string();
             inst.send_control(json!({ "type": "set-approval-mode", "mode": mode }));
             let entry = push_log_entry(
@@ -2245,9 +2383,7 @@ impl InstanceManager {
         };
         let ser = {
             let mut st = self.inner.state.lock().unwrap();
-            let Some(inst) = st.instances.get_mut(id) else {
-                return None;
-            };
+            let inst = st.instances.get_mut(id)?;
             inst.config.tunnel_provider = clean.to_string();
             let ser = serialize_instance(inst, &self.inner.context_store_dir, false);
             save_instances_to_disk(&self.inner.latch_home, &st.instances, &st.instance_order);
@@ -2661,9 +2797,7 @@ impl InstanceManager {
         let resolved = resolve_path_string(folder_path);
         let ser = {
             let mut st = self.inner.state.lock().unwrap();
-            let Some(inst) = st.instances.get_mut(id) else {
-                return None;
-            };
+            let inst = st.instances.get_mut(id)?;
             if !inst
                 .config
                 .folders
@@ -2958,9 +3092,7 @@ impl InstanceManager {
     pub fn pin_conversation(&self, id: &str, conversation_id: &str, pinned: bool) -> Option<Vec<String>> {
         let (pins, ser) = {
             let mut st = self.inner.state.lock().unwrap();
-            let Some(inst) = st.instances.get_mut(id) else {
-                return None;
-            };
+            let inst = st.instances.get_mut(id)?;
             let clean = conversation_id.trim();
             if clean.is_empty() {
                 inst.config.pinned_conversation_ids.clear();
@@ -3003,9 +3135,7 @@ impl InstanceManager {
     pub fn archive_conversation(&self, id: &str, conversation_id: &str) -> Option<Value> {
         let (rec, ser, archived_list) = {
             let mut st = self.inner.state.lock().unwrap();
-            let Some(inst) = st.instances.get_mut(id) else {
-                return None;
-            };
+            let inst = st.instances.get_mut(id)?;
             let conv = inst.conversations.remove(conversation_id)?;
             let folder = conv
                 .get("folder")
@@ -3018,6 +3148,18 @@ impl InstanceManager {
                 bundled_cps.push(detail);
             }
             let _ = delete_checkpoint_file(&self.inner.context_store_dir, &folder, conversation_id);
+            let mut slim_snapshots = Vec::new();
+            if let Some(steps) = conv.get("steps").and_then(Value::as_array) {
+                for step in steps {
+                    if let Some(step_id) = step.get("id").and_then(Value::as_str) {
+                        if let Some(snap) =
+                            load_step_snapshot(&self.inner.latch_home, conversation_id, step_id)
+                        {
+                            slim_snapshots.push(slim_step_snapshot(&snap, step_id));
+                        }
+                    }
+                }
+            }
             let rec = json!({
                 "archiveId": generate_uuid_v4(),
                 "archivedAt": unix_ms(),
@@ -3026,7 +3168,7 @@ impl InstanceManager {
                 "folder": folder,
                 "conversation": conv,
                 "checkpoints": bundled_cps,
-                "stepSnapshots": []
+                "stepSnapshots": slim_snapshots
             });
             inst.send_control(json!({
                 "type": "delete-conversation",
@@ -3043,6 +3185,9 @@ impl InstanceManager {
                 .unwrap_or_default();
             save_conversations_for_instance(&self.inner.latch_home, inst);
             let ser = serialize_instance(inst, &self.inner.context_store_dir, false);
+            if !collect_active_conversation_ids(&st.instances, None).contains(conversation_id) {
+                delete_conversation_snapshots(&self.inner.latch_home, conversation_id);
+            }
             st.archived.insert(0, rec.clone());
             save_archived_to_disk(&self.inner.latch_home, &st.archived);
             save_instances_to_disk(&self.inner.latch_home, &st.instances, &st.instance_order);
@@ -3107,6 +3252,21 @@ impl InstanceManager {
                             title,
                             content,
                         );
+                    }
+                }
+            }
+
+            if let Some(snaps) = arch.get("stepSnapshots").and_then(Value::as_array) {
+                if !cid.is_empty() {
+                    for snap in snaps {
+                        if let Some(step_id) = snap.get("stepId").and_then(Value::as_str) {
+                            let _ = save_slim_step_snapshot(
+                                &self.inner.latch_home,
+                                &cid,
+                                step_id,
+                                snap,
+                            );
+                        }
                     }
                 }
             }
@@ -3324,13 +3484,30 @@ impl InstanceManager {
                 .collect(),
             _ => Vec::new(),
         };
+        let primary = folders.first().cloned().unwrap_or_default();
+        let folder_scope = if folders.len() > 1 {
+            "all".to_string()
+        } else {
+            primary.clone()
+        };
+        if !folders.is_empty() {
+            let _ = refresh_folder_git_cache(&folders, false);
+        }
+        let git = if !primary.is_empty() {
+            get_cached_folder_git(&primary)
+        } else {
+            json!({ "isRepo": false, "branch": "", "dirtyCount": 0 })
+        };
         let extra_dirs = self.get_settings_struct().extra_skill_dirs;
         let rules = discover_project_rules(&folders);
         let skills = discover_skills(&folders, &extra_dirs);
         json!({
+            "folder": folder_scope,
+            "folders": folders,
+            "git": git,
             "rules": rules,
             "skills": skills,
-            "projectDir": folders.first().cloned().unwrap_or_default()
+            "projectDir": primary
         })
     }
 
@@ -3717,6 +3894,63 @@ fn push_log_entry(
     Some(entry)
 }
 
+fn collect_active_conversation_ids(
+    instances: &HashMap<String, InstanceRuntime>,
+    exclude_inst_id: Option<&str>,
+) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for (inst_id, inst) in instances {
+        if exclude_inst_id == Some(inst_id.as_str()) {
+            continue;
+        }
+        for conv_id in inst.conversations.keys() {
+            ids.insert(conv_id.clone());
+        }
+    }
+    ids
+}
+
+fn slim_step_snapshot(snap: &Value, fallback_step_id: &str) -> Value {
+    let mut out = snap.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("beforeContent");
+        obj.remove("afterContent");
+        if obj
+            .get("stepId")
+            .and_then(Value::as_str)
+            .map(str::is_empty)
+            .unwrap_or(true)
+        {
+            obj.insert("stepId".to_string(), json!(fallback_step_id));
+        }
+    }
+    out
+}
+
+fn prune_exited_commands(inst: &mut InstanceRuntime) {
+    let mut exited: Vec<(String, u64)> = inst
+        .commands
+        .iter()
+        .filter(|(_, cmd)| cmd.get("status").and_then(Value::as_str) != Some("running"))
+        .map(|(id, cmd)| {
+            let ts = cmd
+                .get("endTime")
+                .and_then(Value::as_u64)
+                .or_else(|| cmd.get("startTime").and_then(Value::as_u64))
+                .unwrap_or(0);
+            (id.clone(), ts)
+        })
+        .collect();
+    if exited.len() <= MAX_EXITED_COMMANDS {
+        return;
+    }
+    exited.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let to_drop = exited.len() - MAX_EXITED_COMMANDS;
+    for (id, _) in exited.into_iter().take(to_drop) {
+        inst.commands.remove(&id);
+    }
+}
+
 fn mark_running_commands_exited(inst: &mut InstanceRuntime, status: &str) {
     let now = unix_ms();
     for cmd in inst.commands.values_mut() {
@@ -3807,6 +4041,7 @@ fn apply_snapshot(inst: &mut InstanceRuntime, msg: &Value) {
                 }),
             );
         }
+        prune_exited_commands(inst);
     }
 }
 
@@ -3997,7 +4232,7 @@ fn serialize_instance(
         "projectDir": c.project_dir,
         "folders": c.folders,
         "disabledFolders": c.disabled_folders,
-        "folderGit": {},
+        "folderGit": Value::Object(get_cached_folder_git_map(&c.folders)),
         "port": c.port,
         "authToken": c.auth_token,
         "tokenRotatedAt": c.token_rotated_at,
@@ -4137,6 +4372,7 @@ fn load_settings_from_disk(latch_home: &Path) -> AppSettings {
             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
                 let mut merged = merge_json_tolerant(&val, AppSettings::default());
                 merged.ui_scale = merged.ui_scale.clamp(80, 135);
+                merged.max_log_lines = merged.max_log_lines.clamp(50, 5000);
                 merged.brand_icon = sanitize_brand_icon(&merged.brand_icon);
                 return merged;
             }
@@ -4162,7 +4398,29 @@ fn load_archived_from_disk(latch_home: &Path) -> Vec<Value> {
                     .and_then(Value::as_array)
                     .or_else(|| parsed.as_array())
                 {
-                    return arr.clone();
+                    let mut compacted = false;
+                    let mut out = arr.clone();
+                    for rec in &mut out {
+                        if let Some(snaps) = rec
+                            .as_object_mut()
+                            .and_then(|o| o.get_mut("stepSnapshots"))
+                            .and_then(Value::as_array_mut)
+                        {
+                            for snap in snaps.iter_mut() {
+                                if let Some(so) = snap.as_object_mut() {
+                                    let had_before = so.remove("beforeContent").is_some();
+                                    let had_after = so.remove("afterContent").is_some();
+                                    if had_before || had_after {
+                                        compacted = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if compacted {
+                        save_archived_to_disk(latch_home, &out);
+                    }
+                    return out;
                 }
             }
         }
@@ -4714,6 +4972,248 @@ mod tests {
             sanitize_brand_icon("data:image/png;base64,iVBORw0KGgo="),
             "data:image/png;base64,iVBORw0KGgo="
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn workspace_intel_returns_folder_git_and_rule_filepath() {
+        let tmp = std::env::temp_dir().join(format!("latch-intel-test-{}", generate_auth_token()));
+        let home = tmp.join("home");
+        let dir_a = tmp.join("wsA");
+        let dir_b = tmp.join("wsB");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_a.join(".latchrules"), "# Latch rules\n").unwrap();
+
+        let mgr = InstanceManager::new(
+            tokio::runtime::Handle::current(),
+            Some(home),
+            None,
+            String::new(),
+            None,
+        );
+
+        let single = mgr.get_workspace_intel(&json!(dir_a.to_string_lossy()));
+        assert_eq!(single["folder"].as_str(), Some(dir_a.to_string_lossy().as_ref()));
+        assert!(single["git"].is_object());
+        let rules = single["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["name"], ".latchrules");
+        assert!(rules[0]["filePath"].as_str().unwrap_or("").ends_with(".latchrules"));
+
+        let multi = mgr.get_workspace_intel(&json!([
+            dir_a.to_string_lossy(),
+            dir_b.to_string_lossy()
+        ]));
+        assert_eq!(multi["folder"], "all");
+        assert_eq!(multi["folders"].as_array().unwrap().len(), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn storage_hygiene_prunes_orphans_trash_and_cleans_snapshots_on_archive_and_delete() {
+        let tmp = std::env::temp_dir().join(format!("latch-hygiene-test-{}", generate_auth_token()));
+        let home = tmp.join("home");
+        let proj = tmp.join("proj");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+
+        let mgr = InstanceManager::new(
+            tokio::runtime::Handle::current(),
+            Some(home.clone()),
+            None,
+            String::new(),
+            None,
+        );
+        let inst = mgr
+            .add_instance(&json!({
+                "projectDir": proj.to_string_lossy(),
+                "name": "HygieneProj",
+                "autoStart": false
+            }))
+            .unwrap();
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+
+        let conv_a = mgr
+            .create_conversation(&inst_id, "Archive Conv", &proj.to_string_lossy())
+            .unwrap();
+        let conv_b = mgr
+            .create_conversation(&inst_id, "Delete Conv", &proj.to_string_lossy())
+            .unwrap();
+        let conv_a_id = conv_a["id"].as_str().unwrap().to_string();
+        let conv_b_id = conv_b["id"].as_str().unwrap().to_string();
+
+        // Seed disk snapshots for convA, convB, and an orphan conversation
+        let snap_a_dir = home.join("gui-snapshots").join(&conv_a_id);
+        let snap_b_dir = home.join("gui-snapshots").join(&conv_b_id);
+        let orphan_dir = home.join("gui-snapshots").join("CONV-ORPHAN");
+        fs::create_dir_all(&snap_a_dir).unwrap();
+        fs::create_dir_all(&snap_b_dir).unwrap();
+        fs::create_dir_all(&orphan_dir).unwrap();
+        fs::write(
+            snap_a_dir.join("step-a1.json"),
+            json!({
+                "stepId": "step-a1",
+                "relPath": "app.js",
+                "op": "modify",
+                "beforeContent": "const x = 1;\n".repeat(100),
+                "afterContent": "const x = 2;\n".repeat(100),
+                "diff": "--- a/app.js\n+++ b/app.js\n-const x = 1;\n+const x = 2;"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(snap_b_dir.join("step-b1.json"), r#"{"stepId":"step-b1","diff":"+b"}"#).unwrap();
+        fs::write(orphan_dir.join("s1.json"), r#"{"stepId":"s1","diff":"orphan"}"#).unwrap();
+
+        // Attach step-a1 to convA
+        {
+            let mut st = mgr.inner.state.lock().unwrap();
+            let rt = st.instances.get_mut(&inst_id).unwrap();
+            let c = rt.conversations.get_mut(&conv_a_id).unwrap();
+            c["steps"] = json!([{ "id": "step-a1", "path": "app.js", "op": "modify" }]);
+        }
+
+        // Seed an expired trash entry (> 7 days old)
+        let old_trash = home.join("trash").join("2026-01-01T00-00-00-000Z");
+        fs::create_dir_all(&old_trash).unwrap();
+        fs::write(old_trash.join("stale.txt"), "expired trash").unwrap();
+        let past = std::time::SystemTime::now() - Duration::from_secs(14 * 24 * 60 * 60);
+        let times = fs::FileTimes::new().set_modified(past);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            let dir_handle = fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&old_trash)
+                .unwrap();
+            dir_handle.set_times(times).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            let dir_handle = fs::File::open(&old_trash).unwrap();
+            dir_handle.set_times(times).unwrap();
+        }
+
+        // 1. Archiving convA removes gui-snapshots/<convA>, strips before/afterContent, and restores diff
+        let arch = mgr.archive_conversation(&inst_id, &conv_a_id).unwrap();
+        assert!(!snap_a_dir.exists(), "archive_conversation must delete gui-snapshots/<convA>");
+        let arch_snaps = arch["stepSnapshots"].as_array().unwrap();
+        assert_eq!(arch_snaps.len(), 1);
+        assert!(arch_snaps[0].get("beforeContent").is_none());
+        assert!(arch_snaps[0].get("afterContent").is_none());
+        assert!(arch_snaps[0]["diff"].as_str().unwrap().contains("+const x = 2;"));
+
+        let archive_id = arch["archiveId"].as_str().unwrap().to_string();
+        let restored = mgr
+            .restore_archived_conversation(&archive_id, &inst_id, false)
+            .unwrap();
+        assert_eq!(restored["id"], conv_a_id);
+        let diff = mgr.get_step_diff(&conv_a_id, "step-a1", &inst_id);
+        assert!(diff["diff"].as_str().unwrap_or("").contains("+const x = 2;"));
+
+        // 2. run_storage_hygiene removes orphan snapshot dir and expired trash while keeping active convs
+        let report = mgr.run_storage_hygiene(0);
+        assert!(report.orphan_snapshot_dirs_removed >= 1);
+        assert!(!orphan_dir.exists(), "orphan snapshot dir must be pruned");
+        assert!(snap_b_dir.exists(), "active convB snapshot dir must remain");
+        assert!(report.trash_entries_removed >= 1);
+        assert!(!old_trash.exists(), "expired trash entry must be pruned");
+
+        // 3. delete_instance removes gui-snapshots for its conversations
+        assert!(mgr.delete_instance(&inst_id).await);
+        assert!(!snap_b_dir.exists(), "delete_instance must delete convB snapshots");
+        assert!(!snap_a_dir.exists(), "delete_instance must delete restored convA snapshots");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn caps_exited_commands_and_clamps_max_log_lines() {
+        let tmp = std::env::temp_dir().join(format!("latch-caps-test-{}", generate_auth_token()));
+        let home = tmp.join("home");
+        let proj = tmp.join("proj");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+
+        let mgr = InstanceManager::new(
+            tokio::runtime::Handle::current(),
+            Some(home.clone()),
+            None,
+            String::new(),
+            None,
+        );
+        let inst = mgr
+            .add_instance(&json!({
+                "projectDir": proj.to_string_lossy(),
+                "name": "CapsProj",
+                "autoStart": false
+            }))
+            .unwrap();
+        let inst_id = inst["id"].as_str().unwrap().to_string();
+
+        // 1. max_log_lines clamps to 50..=5000 and trims existing logs when lowered
+        let (hi, _) = mgr.update_settings(json!({ "maxLogLines": 99999 }), false);
+        assert_eq!(hi["maxLogLines"], 5000);
+
+        {
+            let mut st = mgr.inner.state.lock().unwrap();
+            let rt = st.instances.get_mut(&inst_id).unwrap();
+            for i in 0..120 {
+                let _ = push_log_entry(rt, "system", "info", &format!("log {i}"), 5000);
+            }
+            assert!(rt.logs.len() >= 120);
+        }
+
+        let (lo, _) = mgr.update_settings(json!({ "maxLogLines": 5 }), false);
+        assert_eq!(lo["maxLogLines"], 50);
+        {
+            let st = mgr.inner.state.lock().unwrap();
+            let rt = st.instances.get(&inst_id).unwrap();
+            assert_eq!(rt.logs.len(), 50);
+        }
+
+        // 2. Exited commands are capped at MAX_EXITED_COMMANDS while running commands stay untouched
+        {
+            let mut st = mgr.inner.state.lock().unwrap();
+            let rt = st.instances.get_mut(&inst_id).unwrap();
+            rt.commands.insert(
+                "run-1".to_string(),
+                json!({ "id": "run-1", "status": "running", "startTime": 1 }),
+            );
+            rt.commands.insert(
+                "run-2".to_string(),
+                json!({ "id": "run-2", "status": "running", "startTime": 2 }),
+            );
+            for i in 0..65u64 {
+                rt.commands.insert(
+                    format!("cmd-{i:03}"),
+                    json!({
+                        "id": format!("cmd-{i:03}"),
+                        "status": "exited",
+                        "startTime": 100 + i,
+                        "endTime": 200 + i
+                    }),
+                );
+            }
+            prune_exited_commands(rt);
+            assert!(rt.commands.contains_key("run-1"));
+            assert!(rt.commands.contains_key("run-2"));
+            let exited_count = rt
+                .commands
+                .values()
+                .filter(|c| c.get("status").and_then(Value::as_str) != Some("running"))
+                .count();
+            assert_eq!(exited_count, MAX_EXITED_COMMANDS);
+            assert!(!rt.commands.contains_key("cmd-000"), "oldest exited command should be dropped");
+            assert!(rt.commands.contains_key("cmd-064"), "newest exited command should be kept");
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

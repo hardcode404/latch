@@ -585,11 +585,11 @@ impl McpState {
             self.set_session_root_dir(session_id, real.clone(), false);
             return real;
         }
-        if self.http_port.is_none() || self.configured_folders.len() <= 1 {
-            if path_key_lower(&real) != path_key_lower(&self.root_dir) {
-                self.set_session_root_dir(session_id, real.clone(), true);
-                self.notify_project_changed();
-            }
+        if (self.http_port.is_none() || self.configured_folders.len() <= 1)
+            && path_key_lower(&real) != path_key_lower(&self.root_dir)
+        {
+            self.set_session_root_dir(session_id, real.clone(), true);
+            self.notify_project_changed();
         }
         real
     }
@@ -930,7 +930,7 @@ impl McpState {
                 _ => true,
             })
             .collect();
-        pinned.sort_by(|a, b| b.updated_at.max(b.created_at).cmp(&a.updated_at.max(a.created_at)));
+        pinned.sort_by_key(|c| std::cmp::Reverse(c.updated_at.max(c.created_at)));
         pinned.first().map(|c| c.id.clone())
     }
 
@@ -946,7 +946,7 @@ impl McpState {
                 _ => true,
             })
             .collect();
-        candidates.sort_by(|a, b| b.updated_at.max(b.created_at).cmp(&a.updated_at.max(a.created_at)));
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.updated_at.max(c.created_at)));
         candidates.first().map(|c| c.id.clone())
     }
 
@@ -1263,9 +1263,7 @@ impl McpState {
                 entry.tools.push(tool.to_string());
             }
             entry.times.push(now);
-            if op == "delete" || op == "revert" {
-                entry.op = op.to_string();
-            } else if entry.op != "create" {
+            if op == "delete" || op == "revert" || entry.op != "create" {
                 entry.op = op.to_string();
             }
             if added.is_none() || removed.is_none() {
@@ -1432,7 +1430,7 @@ impl McpState {
         };
         let abs_path = if !s.abs_path.is_empty() {
             PathBuf::from(&s.abs_path)
-        } else if let Some(ref sn) = snap.as_ref().filter(|x| !x.abs_path.is_empty()) {
+        } else if let Some(sn) = snap.as_ref().filter(|x| !x.abs_path.is_empty()) {
             PathBuf::from(&sn.abs_path)
         } else if !s.rel_path.is_empty() {
             resolve_abs(&self.root_dir, &s.rel_path)

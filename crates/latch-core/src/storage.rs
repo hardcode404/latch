@@ -1,8 +1,211 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const GIT_CACHE_TTL_MS: u64 = 30_000;
+const GIT_PROBE_TIMEOUT_MS: u64 = 5_000;
+
+struct GitCacheEntry {
+    checked_at_ms: u64,
+    value: Value,
+}
+
+fn git_status_cache() -> &'static Mutex<HashMap<String, GitCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, GitCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn git_inflight_set() -> &'static Mutex<HashSet<String>> {
+    static INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct GitInflightGuard(String);
+
+impl Drop for GitInflightGuard {
+    fn drop(&mut self) {
+        let mut inflight = git_inflight_set()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        inflight.remove(&self.0);
+    }
+}
+
+fn run_git_probe_with_timeout(dir: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let _ = Command::new("taskkill")
+                            .args(["/PID", &pid.to_string(), "/T", "/F"])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    let _ = pid;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let bytes = reader.join().unwrap_or_default();
+    let st = status?;
+    if !st.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub fn probe_folder_git_status(folder: &str) -> Value {
+    let dir = PathBuf::from(resolve_path_string(folder));
+    if !dir.is_dir() {
+        return json!({ "isRepo": false, "branch": "", "dirtyCount": 0 });
+    }
+    let timeout = Duration::from_millis(GIT_PROBE_TIMEOUT_MS);
+    let Some(rev_out) = run_git_probe_with_timeout(&dir, &["rev-parse", "--abbrev-ref", "HEAD"], timeout) else {
+        return json!({ "isRepo": false, "branch": "", "dirtyCount": 0 });
+    };
+    let branch = rev_out.trim().to_string();
+    if branch.is_empty() {
+        return json!({ "isRepo": false, "branch": "", "dirtyCount": 0 });
+    }
+
+    let dirty_count = run_git_probe_with_timeout(&dir, &["status", "--porcelain"], timeout)
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0);
+
+    json!({
+        "isRepo": true,
+        "branch": branch,
+        "dirtyCount": dirty_count
+    })
+}
+
+pub fn get_cached_folder_git(folder: &str) -> Value {
+    let key = resolve_path_string(folder).to_lowercase();
+    let cache = git_status_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = cache.get(&key) {
+        return entry.value.clone();
+    }
+    json!({ "isRepo": false, "branch": "", "dirtyCount": 0 })
+}
+
+pub fn get_cached_folder_git_map(folders: &[String]) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    let cache = git_status_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for f in folders {
+        let key = resolve_path_string(f).to_lowercase();
+        if let Some(entry) = cache.get(&key) {
+            out.insert(f.clone(), entry.value.clone());
+        }
+    }
+    out
+}
+
+/// Refreshes stale/uncached folder git statuses synchronously (call from a blocking thread).
+/// Returns `true` if any folder's git status changed compared to the previous cached value.
+pub fn refresh_folder_git_cache(folders: &[String], force: bool) -> bool {
+    let now = unix_ms();
+    let mut to_probe: Vec<(GitInflightGuard, String)> = Vec::new();
+    {
+        let cache = git_status_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut inflight = git_inflight_set()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for f in folders {
+            if f.trim().is_empty() {
+                continue;
+            }
+            let key = resolve_path_string(f).to_lowercase();
+            let stale = force
+                || cache
+                    .get(&key)
+                    .map(|e| now.saturating_sub(e.checked_at_ms) >= GIT_CACHE_TTL_MS)
+                    .unwrap_or(true);
+            if stale && inflight.insert(key.clone()) {
+                to_probe.push((GitInflightGuard(key), f.clone()));
+            }
+        }
+    }
+
+    let mut changed = false;
+    for (guard, folder) in to_probe {
+        let val = probe_folder_git_status(&folder);
+        let checked_at_ms = unix_ms();
+        {
+            let mut cache = git_status_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = cache.get(&guard.0).map(|e| &e.value);
+            if prev != Some(&val) {
+                changed = true;
+            }
+            cache.insert(
+                guard.0.clone(),
+                GitCacheEntry {
+                    checked_at_ms,
+                    value: val,
+                },
+            );
+        }
+        drop(guard);
+    }
+    changed
+}
 
 use serde_json::{json, Value};
 
@@ -91,7 +294,7 @@ pub fn sha256_hex(input: &[u8]) -> String {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -204,10 +407,8 @@ fn copy_dir_non_destructive(src: &Path, dst: &Path) -> usize {
         }
         if ft.is_dir() {
             copied += copy_dir_non_destructive(&src_path, &dst_path);
-        } else if ft.is_file() && !dst_path.exists() {
-            if fs::copy(&src_path, &dst_path).is_ok() {
-                copied += 1;
-            }
+        } else if ft.is_file() && !dst_path.exists() && fs::copy(&src_path, &dst_path).is_ok() {
+            copied += 1;
         }
     }
     copied
@@ -717,6 +918,33 @@ pub fn load_step_snapshot(
     serde_json::from_str(&raw).ok()
 }
 
+pub fn save_slim_step_snapshot(
+    latch_home: &Path,
+    conversation_id: &str,
+    step_id: &str,
+    snapshot: &Value,
+) -> bool {
+    let safe_conv = sanitize_fs_token(conversation_id);
+    let safe_step = sanitize_fs_token(step_id);
+    if safe_conv.is_empty() || safe_step.is_empty() {
+        return false;
+    }
+    let dir = latch_home.join("gui-snapshots").join(safe_conv);
+    if fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let mut slim = snapshot.clone();
+    if let Some(obj) = slim.as_object_mut() {
+        obj.remove("beforeContent");
+        obj.remove("afterContent");
+        obj.insert("stepId".to_string(), json!(step_id));
+    }
+    let Ok(serialized) = serde_json::to_string(&slim) else {
+        return false;
+    };
+    fs::write(dir.join(format!("{safe_step}.json")), serialized).is_ok()
+}
+
 pub fn delete_conversation_snapshots(latch_home: &Path, conversation_id: &str) {
     let safe_conv = sanitize_fs_token(conversation_id);
     if safe_conv.is_empty() {
@@ -742,6 +970,7 @@ fn sanitize_fs_token(raw: &str) -> String {
 }
 
 const RULE_FILES: &[&str] = &[
+    ".latchrules",
     "AGENTS.md",
     "CLAUDE.md",
     "GEMINI.md",
@@ -749,7 +978,7 @@ const RULE_FILES: &[&str] = &[
     ".windsurfrules",
     ".clinerules",
     ".github/copilot-instructions.md",
-    ];
+];
 
 pub fn discover_project_rules(folders: &[String]) -> Vec<Value> {
     let mut out = Vec::new();
@@ -771,9 +1000,11 @@ pub fn discover_project_rules(folders: &[String]) -> Vec<Value> {
             let content = fs::read_to_string(&full).unwrap_or_default();
             let size = content.len();
             let preview: String = content.chars().take(240).collect();
+            let full_str = full.to_string_lossy().into_owned();
             out.push(json!({
                 "name": rel,
-                "path": full.to_string_lossy(),
+                "filePath": full_str,
+                "path": full_str,
                 "projectFolder": dir.to_string_lossy(),
                 "size": size,
                 "preview": preview,
@@ -1051,5 +1282,44 @@ mod tests {
         assert!(!second.migrated);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn git_probe_and_cache_refresh_track_repo_and_clear_inflight() {
+        let non_repo = std::env::temp_dir().join(format!("latch-nonrepo-{}", generate_auth_token()));
+        fs::create_dir_all(&non_repo).unwrap();
+        let non_repo_str = non_repo.to_string_lossy().into_owned();
+
+        let non_status = probe_folder_git_status(&non_repo_str);
+        assert_eq!(non_status["isRepo"], false);
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .to_path_buf();
+        let repo_str = repo_root.to_string_lossy().into_owned();
+
+        let repo_status = probe_folder_git_status(&repo_str);
+        assert_eq!(repo_status["isRepo"], true);
+        assert!(!repo_status["branch"].as_str().unwrap_or("").is_empty());
+
+        let folders = vec![repo_str.clone(), non_repo_str.clone()];
+        let changed_first = refresh_folder_git_cache(&folders, true);
+        assert!(changed_first);
+
+        let cached_repo = get_cached_folder_git(&repo_str);
+        assert_eq!(cached_repo["isRepo"], true);
+
+        // Immediate repeat without force should hit TTL cache and report unchanged
+        let changed_second = refresh_folder_git_cache(&folders, false);
+        assert!(!changed_second);
+
+        // Inflight guard must have released both keys
+        let inflight = git_inflight_set().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!inflight.contains(&resolve_path_string(&repo_str).to_lowercase()));
+        assert!(!inflight.contains(&resolve_path_string(&non_repo_str).to_lowercase()));
+
+        let _ = fs::remove_dir_all(&non_repo);
     }
 }

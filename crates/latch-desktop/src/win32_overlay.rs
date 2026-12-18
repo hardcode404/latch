@@ -1,21 +1,25 @@
 #[cfg(target_os = "windows")]
 mod imp {
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, RECT,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0,
     };
+    use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
     use windows_sys::Win32::System::Threading::{
-        AttachThreadInput, CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
-        QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        AttachThreadInput, CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentProcessId,
+        GetCurrentThreadId, OpenEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent,
+        WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetForegroundWindow,
         GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
         IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
         ShowWindow, SystemParametersInfoW, ASFW_ANY, GWL_EXSTYLE, HWND_TOPMOST, SPI_GETWORKAREA,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
-        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+        SW_RESTORE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
 
     /// Configure a Win32 HWND as a non-focus-stealing, taskbar-hidden, always-on-top toast overlay.
@@ -38,7 +42,7 @@ mod imp {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
     }
@@ -250,10 +254,53 @@ mod imp {
 
     pub struct SingleInstanceGuard {
         handle: HANDLE,
+        show_event: HANDLE,
+        shutdown: Arc<AtomicBool>,
+        listener: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl SingleInstanceGuard {
+        /// Starts a lightweight background thread that listens for second-instance launch signals
+        /// and invokes `on_show` so a minimized-to-tray instance can recreate/focus its dashboard.
+        pub fn start_show_listener<F>(&mut self, on_show: F)
+        where
+            F: Fn() + Send + 'static,
+        {
+            if self.show_event.is_null() || self.listener.is_some() {
+                return;
+            }
+            let ev_raw = self.show_event as usize;
+            let shutdown = Arc::clone(&self.shutdown);
+            let handle = std::thread::spawn(move || {
+                let ev = ev_raw as HANDLE;
+                loop {
+                    let rc = unsafe { WaitForSingleObject(ev, INFINITE) };
+                    if shutdown.load(Ordering::Acquire) || rc != WAIT_OBJECT_0 {
+                        break;
+                    }
+                    on_show();
+                }
+            });
+            self.listener = Some(handle);
+        }
     }
 
     impl Drop for SingleInstanceGuard {
         fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Release);
+            if !self.show_event.is_null() {
+                unsafe {
+                    SetEvent(self.show_event);
+                }
+            }
+            if let Some(t) = self.listener.take() {
+                let _ = t.join();
+            }
+            if !self.show_event.is_null() {
+                unsafe {
+                    CloseHandle(self.show_event);
+                }
+            }
             if !self.handle.is_null() {
                 unsafe {
                     CloseHandle(self.handle);
@@ -262,24 +309,54 @@ mod imp {
         }
     }
 
+    fn signal_existing_instance(event_name: &str) -> bool {
+        let mut wide: Vec<u16> = event_name.encode_utf16().collect();
+        wide.push(0);
+        unsafe {
+            let ev = OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr());
+            if ev.is_null() {
+                return false;
+            }
+            AllowSetForegroundWindow(ASFW_ANY);
+            let ok = SetEvent(ev) != 0;
+            CloseHandle(ev);
+            ok
+        }
+    }
+
     /// Acquires a per-user Windows named mutex. Returns `None` if another `latch-desktop` instance
-    /// already holds it, after attempting to restore and focus that instance's main window.
+    /// already holds it, after signaling that instance to restore/focus its main window (even if
+    /// its dashboard was unloaded to tray).
     pub fn acquire_single_instance(mutex_name: &str) -> Option<SingleInstanceGuard> {
         let mut wide: Vec<u16> = mutex_name.encode_utf16().collect();
         wide.push(0);
+        let event_name = format!("{mutex_name}_ShowEvent");
         unsafe {
             let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
             if handle.is_null() {
                 return Some(SingleInstanceGuard {
                     handle: std::ptr::null_mut(),
+                    show_event: std::ptr::null_mut(),
+                    shutdown: Arc::new(AtomicBool::new(false)),
+                    listener: None,
                 });
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(handle);
-                focus_existing_app_window();
+                if !signal_existing_instance(&event_name) {
+                    focus_existing_app_window();
+                }
                 return None;
             }
-            Some(SingleInstanceGuard { handle })
+            let mut ev_wide: Vec<u16> = event_name.encode_utf16().collect();
+            ev_wide.push(0);
+            let show_event = CreateEventW(std::ptr::null(), 0, 0, ev_wide.as_ptr());
+            Some(SingleInstanceGuard {
+                handle,
+                show_event,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                listener: None,
+            })
         }
     }
 
@@ -333,6 +410,26 @@ mod imp {
             }
         }
     }
+    pub fn bring_window_to_front(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let target = hwnd_raw as HWND;
+        unsafe {
+            AllowSetForegroundWindow(ASFW_ANY);
+            if IsIconic(target) != 0 {
+                ShowWindow(target, SW_RESTORE);
+            }
+            BringWindowToTop(target);
+            SetForegroundWindow(target);
+        }
+    }
+
+    pub fn trim_process_working_set() {
+        unsafe {
+            let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -343,6 +440,14 @@ mod imp {
 
     pub struct SingleInstanceGuard {
         lock_path: PathBuf,
+    }
+
+    impl SingleInstanceGuard {
+        pub fn start_show_listener<F>(&mut self, _on_show: F)
+        where
+            F: Fn() + Send + 'static,
+        {
+        }
     }
 
     impl Drop for SingleInstanceGuard {
@@ -443,9 +548,41 @@ mod imp {
                 .unwrap_or(false)
         }
     }
+    pub fn bring_window_to_front(_hwnd_raw: isize) {}
+    pub fn trim_process_working_set() {}
 }
 
 pub use imp::{
-    acquire_single_instance, configure_toast_window, focus_browser_window, hide_toast_window,
-    position_toast_bottom_right, primary_work_area, SingleInstanceGuard,
+    acquire_single_instance, bring_window_to_front, configure_toast_window, focus_browser_window,
+    hide_toast_window, position_toast_bottom_right, primary_work_area, trim_process_working_set,
+    SingleInstanceGuard,
 };
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn single_instance_signals_show_event_on_second_acquire() {
+        let name = format!("Local\\LatchTestSingleton_{}", std::process::id());
+        let mut first = acquire_single_instance(&name).expect("first acquire should succeed");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        first.start_show_listener(move || {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let second = acquire_single_instance(&name);
+        assert!(second.is_none(), "second acquire should return None");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        drop(first);
+    }
+}

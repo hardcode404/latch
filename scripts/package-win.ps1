@@ -52,8 +52,19 @@ try {
   $portableName = "Latch-$version-win-x64.exe"
   $plainExe = Join-Path $destDir "Latch.exe"
   $portableExe = Join-Path $destDir $portableName
-  Copy-Item $srcExe $plainExe -Force
-  Copy-Item $srcExe $portableExe -Force
+  foreach ($targetPath in @($plainExe, $portableExe)) {
+    try {
+      Copy-Item $srcExe $targetPath -Force
+    } catch {
+      # Windows allows renaming a running executable aside so the updated binary lands cleanly
+      $prevPath = "$targetPath.prev"
+      Remove-Item $prevPath -Force -ErrorAction SilentlyContinue
+      if (Test-Path $targetPath) {
+        Move-Item $targetPath $prevPath -Force
+      }
+      Copy-Item $srcExe $targetPath -Force
+    }
+  }
 
   $verInfo = (Get-Item $plainExe).VersionInfo
   $sizeMb = (Get-Item $plainExe).Length / 1MB

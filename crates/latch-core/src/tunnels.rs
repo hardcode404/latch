@@ -61,7 +61,7 @@ impl ActiveTunnel {
 }
 
 pub fn compute_tunnel_backoff_ms(attempt: u32) -> u64 {
-    let n = attempt.max(1).min(8);
+    let n = attempt.clamp(1, 8);
     (1000u64.saturating_mul(1u64 << (n - 1))).min(30_000)
 }
 

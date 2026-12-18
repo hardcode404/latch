@@ -86,7 +86,7 @@ pub fn sha256_bytes(input: &[u8]) -> [u8; 32] {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -457,6 +457,7 @@ impl ContextCompactor {
         self.merge_into_meter(key, DEFAULT_METER_KEY);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn hydrate_meter(
         &mut self,
         conv_id: &str,
@@ -991,7 +992,11 @@ impl ContextCompactor {
 
     fn git_status(root: &str) -> Option<Vec<String>> {
         let mut cmd = Command::new("git");
-        cmd.args(["status", "--short", "--branch"]).current_dir(root);
+        cmd.args(["status", "--short", "--branch"])
+            .current_dir(root)
+            .env_clear()
+            .envs(crate::jobs::clean_child_env())
+            .stdin(std::process::Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1027,7 +1032,7 @@ impl ContextCompactor {
         format!("## {title}\n{body}\n")
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn compact(
         &mut self,
         input: CompactInput,

@@ -131,7 +131,9 @@ fn list_relative_files(root: &Path, prefix: &str, out: &mut Vec<String>) {
     }
 }
 
-fn collect_source_files(source_dir: Option<&Path>) -> (Option<Value>, Vec<(String, Vec<u8>)>, String) {
+type SourceExtFiles = (Option<Value>, Vec<(String, Vec<u8>)>, String);
+
+fn collect_source_files(source_dir: Option<&Path>) -> SourceExtFiles {
     if let Some(dir) = source_dir {
         if let Some(manifest) = read_manifest_from_dir(dir) {
             let mut rels = Vec::new();
@@ -236,10 +238,9 @@ pub fn sync_chrome_extension(latch_home: &Path, source_dir: Option<&Path>) -> Va
         != Some(src_version.as_str());
 
     for rel in existing {
-        if !src_set.contains(&rel.to_lowercase()) {
-            if fs::remove_file(target_dir.join(&rel)).is_ok() {
-                changed = true;
-            }
+        if !src_set.contains(&rel.to_lowercase()) && fs::remove_file(target_dir.join(&rel)).is_ok()
+        {
+            changed = true;
         }
     }
 

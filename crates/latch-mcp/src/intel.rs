@@ -906,14 +906,17 @@ mod tests {
         )
         .unwrap();
 
-        let skills = discover_skills(&[proj.clone()], &[user_dir.to_string_lossy().into_owned()]);
+        let skills = discover_skills(
+            std::slice::from_ref(&proj),
+            &[user_dir.to_string_lossy().into_owned()],
+        );
         let hit = skills.iter().find(|s| s.id == "deploy-helper").unwrap();
         assert_eq!(hit.scope, "project");
         assert_eq!(hit.description, "Project desc");
 
         let loaded = read_skill_content(
             "deploy-helper",
-            &[proj.clone()],
+            std::slice::from_ref(&proj),
             &[user_dir.to_string_lossy().into_owned()],
         )
         .unwrap();

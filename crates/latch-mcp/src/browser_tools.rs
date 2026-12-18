@@ -182,14 +182,44 @@ async fn read_ws_message(
     }
 }
 
+type PendingCdpMap = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+type CdpConnection = (
+    mpsc::UnboundedSender<Vec<u8>>,
+    PendingCdpMap,
+    Arc<Notify>,
+    Arc<Notify>,
+);
+
+fn remove_dir_with_retries(dir: &Path) {
+    if !dir.exists() {
+        return;
+    }
+    for attempt in 0..20 {
+        if fs::remove_dir_all(dir).is_ok() || !dir.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(if attempt < 5 { 40 } else { 80 }));
+    }
+}
+
+fn cleanup_cdp_browser(child: &mut Child, user_data_dir: &Path) {
+    if let Some(pid) = child.id() {
+        crate::jobs::kill_process_tree_pid(pid);
+    }
+    let _ = child.start_kill();
+    let _ = child.try_wait();
+    remove_dir_with_retries(user_data_dir);
+}
+
 struct CdpSession {
     child: Child,
     user_data_dir: PathBuf,
     ws_tx: mpsc::UnboundedSender<Vec<u8>>,
-    pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    pending: PendingCdpMap,
     load_notify: Arc<Notify>,
     dom_notify: Arc<Notify>,
     next_id: u64,
+    cleaned_up: bool,
 }
 
 impl CdpSession {
@@ -218,9 +248,24 @@ impl CdpSession {
         !self.ws_tx.is_closed() && matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn close(mut self) {
-        let _ = self.child.start_kill();
-        let _ = fs::remove_dir_all(&self.user_data_dir);
+    fn cleanup_now(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
+        cleanup_cdp_browser(&mut self.child, &self.user_data_dir);
+    }
+
+    async fn close_gracefully(mut self) {
+        let _ = self.send_cmd("Browser.close", json!({}), 1500).await;
+        let _ = tokio::time::timeout(Duration::from_millis(1200), self.child.wait()).await;
+        self.cleanup_now();
+    }
+}
+
+impl Drop for CdpSession {
+    fn drop(&mut self) {
+        self.cleanup_now();
     }
 }
 
@@ -252,12 +297,7 @@ async fn connect_cdp_websocket(
     ws_url: &str,
     console_logs: Arc<StdMutex<Vec<Value>>>,
     allow_external_flag: Arc<AtomicBool>,
-) -> Result<(
-    mpsc::UnboundedSender<Vec<u8>>,
-    Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
-    Arc<Notify>,
-    Arc<Notify>,
-), String> {
+) -> Result<CdpConnection, String> {
     let parsed = Url::parse(ws_url).map_err(|e| format!("Invalid CDP WebSocket URL: {e}"))?;
     let host = parsed.host_str().unwrap_or("127.0.0.1");
     let port = parsed.port().unwrap_or(9222);
@@ -305,8 +345,7 @@ async fn connect_cdp_websocket(
 
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
-        Arc::new(StdMutex::new(HashMap::new()));
+    let pending: PendingCdpMap = Arc::new(StdMutex::new(HashMap::new()));
     let load_notify = Arc::new(Notify::new());
     let dom_notify = Arc::new(Notify::new());
 
@@ -524,7 +563,7 @@ impl BrowserControllerHandle {
         }
         if !inner.enabled {
             if let Some(sess) = inner.session.take() {
-                sess.close();
+                sess.close_gracefully().await;
             }
         }
     }
@@ -549,7 +588,7 @@ impl BrowserControllerHandle {
         Ok(parsed.to_string())
     }
 
-    async fn ensure_session<'a>(inner: &'a mut BrowserControllerInner) -> Result<&'a mut CdpSession, String> {
+    async fn ensure_session(inner: &mut BrowserControllerInner) -> Result<&mut CdpSession, String> {
         if !inner.enabled {
             return Err("Headless browser tool is disabled in Latch Settings.".to_string());
         }
@@ -559,7 +598,7 @@ impl BrowserControllerHandle {
             }
         }
         if let Some(old) = inner.session.take() {
-            old.close();
+            old.close_gracefully().await;
         }
 
         let browser_exe = find_system_browser().ok_or_else(|| {
@@ -574,20 +613,33 @@ impl BrowserControllerHandle {
         let _ = fs::create_dir_all(&user_data_dir);
         let (w, h) = get_resolution_viewport(&inner.resolution);
 
+        let is_edge = browser_exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase().contains("msedge"))
+            .unwrap_or(false);
+
         let mut cmd = Command::new(&browser_exe);
         cmd.args([
             "--headless=new",
             "--remote-debugging-port=0",
             "--disable-gpu",
+            "--disable-crash-reporter",
             "--no-first-run",
             "--no-default-browser-check",
             &format!("--window-size={w},{h}"),
             &format!("--user-data-dir={}", user_data_dir.display()),
-            "about:blank",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        ]);
+        if is_edge {
+            cmd.arg("--edge-skip-compat-layer-relaunch");
+        }
+        cmd.arg("about:blank")
+            .env_clear()
+            .envs(crate::jobs::clean_child_env())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         #[cfg(windows)]
         {
             cmd.creation_flags(0x0800_0000);
@@ -595,11 +647,17 @@ impl BrowserControllerHandle {
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("Failed launching headless browser: {e}"))?;
+            .map_err(|e| {
+                let _ = fs::remove_dir_all(&user_data_dir);
+                format!("Failed launching headless browser: {e}")
+            })?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| "Could not read browser stderr for CDP port.".to_string())?;
+            .ok_or_else(|| {
+                cleanup_cdp_browser(&mut child, &user_data_dir);
+                "Could not read browser stderr for CDP port.".to_string()
+            })?;
 
         let (port_tx, port_rx) = oneshot::channel::<u16>();
         let port_tx_slot = Arc::new(StdMutex::new(Some(port_tx)));
@@ -622,8 +680,7 @@ impl BrowserControllerHandle {
         let cdp_port = match tokio::time::timeout(Duration::from_secs(12), port_rx).await {
             Ok(Ok(p)) => p,
             _ => {
-                let _ = child.start_kill();
-                let _ = fs::remove_dir_all(&user_data_dir);
+                cleanup_cdp_browser(&mut child, &user_data_dir);
                 return Err("Timed out waiting for headless browser CDP port.".to_string());
             }
         };
@@ -631,7 +688,10 @@ impl BrowserControllerHandle {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                cleanup_cdp_browser(&mut child, &user_data_dir);
+                e.to_string()
+            })?;
         let mut page_ws_url = String::new();
         for _ in 0..20 {
             if let Ok(resp) = http
@@ -660,17 +720,23 @@ impl BrowserControllerHandle {
         }
 
         if page_ws_url.is_empty() {
-            let _ = child.start_kill();
-            let _ = fs::remove_dir_all(&user_data_dir);
+            cleanup_cdp_browser(&mut child, &user_data_dir);
             return Err("Could not discover CDP page WebSocket target.".to_string());
         }
 
-        let (ws_tx, pending, load_notify, dom_notify) = connect_cdp_websocket(
+        let (ws_tx, pending, load_notify, dom_notify) = match connect_cdp_websocket(
             &page_ws_url,
             inner.console_logs.clone(),
             inner.allow_external_flag.clone(),
         )
-        .await?;
+        .await
+        {
+            Ok(conn) => conn,
+            Err(e) => {
+                cleanup_cdp_browser(&mut child, &user_data_dir);
+                return Err(e);
+            }
+        };
         let mut sess = CdpSession {
             child,
             user_data_dir,
@@ -679,6 +745,7 @@ impl BrowserControllerHandle {
             load_notify,
             dom_notify,
             next_id: 1,
+            cleaned_up: false,
         };
         let _ = sess.send_cmd("Page.enable", json!({}), 5000).await;
         let _ = sess.send_cmd("Runtime.enable", json!({}), 5000).await;
@@ -1092,8 +1159,14 @@ impl BrowserControllerHandle {
     pub async fn close(&self) {
         let mut inner = self.inner.lock().await;
         if let Some(sess) = inner.session.take() {
-            sess.close();
+            sess.close_gracefully().await;
         }
+    }
+
+    #[cfg(test)]
+    async fn active_profile_dir(&self) -> Option<PathBuf> {
+        let inner = self.inner.lock().await;
+        inner.session.as_ref().map(|s| s.user_data_dir.clone())
     }
 }
 
@@ -1204,7 +1277,18 @@ mod tests {
             _ => panic!("expected image blocks"),
         }
 
+        let profile_dir = ctrl
+            .active_profile_dir()
+            .await
+            .expect("CDP session should have an active profile directory");
+        assert!(profile_dir.is_dir(), "CDP profile dir should exist while open");
+
         ctrl.close().await;
+        assert!(
+            !profile_dir.exists(),
+            "CDP close() should terminate browser tree and remove temp profile {}",
+            profile_dir.display()
+        );
         srv.abort();
     }
 }

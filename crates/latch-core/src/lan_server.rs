@@ -70,12 +70,12 @@ pub fn verify_password(password: &str, stored_hash: &str) -> bool {
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(s.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16)?;
         let lo = (pair[1] as char).to_digit(16)?;
         out.push(((hi << 4) | lo) as u8);
@@ -631,8 +631,8 @@ async fn api_auth_login(
         let now = unix_ms();
         if let Some(rec) = st.failed_attempts.get(&ip).cloned() {
             if rec.locked_until > now {
-                let retry_sec = ((rec.locked_until - now + 999) / 1000).max(1);
-                let mins = (retry_sec + 59) / 60;
+                let retry_sec = (rec.locked_until - now).div_ceil(1000).max(1);
+                let mins = retry_sec.div_ceil(60);
                 return json_resp_with_header(
                     StatusCode::TOO_MANY_REQUESTS,
                     json!({

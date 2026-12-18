@@ -858,7 +858,8 @@ async fn run_diag_cmd(program: &str, args: &[&str], cwd: &Path) -> (bool, String
         .envs(clean_child_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
         cmd.creation_flags(0x0800_0000);
@@ -876,6 +877,38 @@ async fn run_diag_cmd(program: &str, args: &[&str], cwd: &Path) -> (bool, String
         }
         Ok(Err(e)) => (false, e.to_string()),
         Err(_) => (false, "Diagnostic command timed out (18s).".to_string()),
+    }
+}
+
+async fn run_git_cmd(
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<std::process::Output, Option<std::io::Error>> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(clean_child_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let child = cmd.spawn().map_err(Some)?;
+    let pid = child.id();
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => Err(Some(e)),
+        Err(_) => {
+            if let Some(p) = pid {
+                kill_process_tree_pid(p);
+            }
+            Err(None)
+        }
     }
 }
 
@@ -1079,19 +1112,14 @@ pub async fn handle_tool_call(
                 }
                 (dir, rel_file)
             };
-            let mut cmd = Command::new("git");
-            cmd.arg("diff");
+            let mut git_args: Vec<&str> = vec!["diff"];
             if let Some(ref rf) = rel_arg {
-                cmd.args(["--", rf]);
+                git_args.push("--");
+                git_args.push(rf.as_str());
             }
-            cmd.current_dir(&target_dir);
-            #[cfg(windows)]
-            {
-                cmd.creation_flags(0x0800_0000);
-            }
-            let out = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await;
+            let out = run_git_cmd(&git_args, &target_dir, Duration::from_secs(15)).await;
             let text = match out {
-                Ok(Ok(o)) => {
+                Ok(o) => {
                     let s = String::from_utf8_lossy(&o.stdout);
                     let trimmed = s.trim();
                     if !o.status.success() && trimmed.is_empty() {
@@ -1112,8 +1140,8 @@ pub async fn handle_tool_call(
                         trimmed.to_string()
                     }
                 }
-                Ok(Err(e)) => format!("Git diff unavailable ({}): {e}", target_dir.display()),
-                Err(_) => format!("Git diff timed out ({}).", target_dir.display()),
+                Err(Some(e)) => format!("Git diff unavailable ({}): {e}", target_dir.display()),
+                Err(None) => format!("Git diff timed out ({}).", target_dir.display()),
             };
             Ok(ToolOutput::Text(text))
         }
@@ -1127,16 +1155,14 @@ pub async fn handle_tool_call(
                     .and_then(|v| v.as_str());
                 st.resolve_working_dir(sid, req)?
             };
-            let mut cmd = Command::new("git");
-            cmd.args(["status", "--short", "--branch"])
-                .current_dir(&target_dir);
-            #[cfg(windows)]
-            {
-                cmd.creation_flags(0x0800_0000);
-            }
-            let out = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await;
+            let out = run_git_cmd(
+                &["status", "--short", "--branch"],
+                &target_dir,
+                Duration::from_secs(10),
+            )
+            .await;
             let text = match out {
-                Ok(Ok(o)) => {
+                Ok(o) => {
                     let s = String::from_utf8_lossy(&o.stdout);
                     let trimmed = s.trim();
                     if !o.status.success() && trimmed.is_empty() {
@@ -1151,8 +1177,8 @@ pub async fn handle_tool_call(
                         trimmed.to_string()
                     }
                 }
-                Ok(Err(e)) => format!("Git status unavailable ({}): {e}", target_dir.display()),
-                Err(_) => format!("Git status timed out ({}).", target_dir.display()),
+                Err(Some(e)) => format!("Git status unavailable ({}): {e}", target_dir.display()),
+                Err(None) => format!("Git status timed out ({}).", target_dir.display()),
             };
             Ok(ToolOutput::Text(text))
         }
@@ -4298,5 +4324,36 @@ mod tests {
         assert!(ro_err.contains("read-only"), "{ro_err}");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn git_status_scrubs_large_latch_env_and_completes_quickly() {
+        struct EnvGuard(&'static str, Option<String>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                if let Some(ref v) = self.1 {
+                    std::env::set_var(self.0, v);
+                } else {
+                    std::env::remove_var(self.0);
+                }
+            }
+        }
+        let _guard = EnvGuard("LATCH_BRAND_ICON", std::env::var("LATCH_BRAND_ICON").ok());
+        std::env::set_var("LATCH_BRAND_ICON", "A".repeat(40_000));
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .to_path_buf();
+        let res = run_git_cmd(
+            &["status", "--short", "--branch"],
+            &repo_root,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        let out = res.expect("git status should not time out or fail under large LATCH_* env");
+        assert!(out.status.success(), "git status failed: {}", String::from_utf8_lossy(&out.stderr));
     }
 }

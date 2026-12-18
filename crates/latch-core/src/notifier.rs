@@ -23,7 +23,7 @@ use latch_protocol::{AppSettings, ToastPayload};
 pub const DEFAULT_NOTIFIER_PORT: u16 = 3789;
 const MAX_BODY_BYTES: usize = 32 * 1024;
 const EVENT_WAIT_TIMEOUT_MS: u64 = 28_000;
-const RENDER_ACK_TIMEOUT_MS: u64 = 2_400;
+const RENDER_ACK_TIMEOUT_MS: u64 = 4_500;
 const DELIVERY_CACHE_TTL_MS: u64 = 30 * 60 * 1000;
 const MAX_DELIVERY_CACHE: usize = 500;
 const PINNED_RECORD_TTL_MS: u64 = 4 * 60 * 60 * 1000;
@@ -61,7 +61,7 @@ pub fn sanitize_browser_process(raw: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub enum NotifierUiCommand {
-    ShowToast(ToastPayload),
+    ShowToast(Box<ToastPayload>),
     DismissToast(String),
     FocusInternalApproval {
         instance_id: String,
@@ -333,7 +333,7 @@ impl NotifierHandle {
 
         let raw_vol = match req.volume {
             Some(v) if v.is_finite() => {
-                if v <= 1.0 && v >= 0.0 {
+                if (0.0..=1.0).contains(&v) {
                     (v * 100.0).round()
                 } else {
                     v.round()
@@ -392,8 +392,14 @@ impl NotifierHandle {
                 .filter(|(_, entry)| now.saturating_sub(entry.at_ms) > DELIVERY_CACHE_TTL_MS)
                 .map(|(k, _)| k.clone())
                 .collect();
-            for k in expired {
-                st.delivery_records.remove(&k);
+            if !expired.is_empty() {
+                for k in expired {
+                    st.delivery_records.remove(&k);
+                }
+                let state = &mut *st;
+                state
+                    .delivery_order
+                    .retain(|k| state.delivery_records.contains_key(k));
             }
             if !event_id.is_empty() {
                 if let Some(existing) = st.delivery_records.get(&event_id) {
@@ -484,7 +490,7 @@ impl NotifierHandle {
         });
 
         if self.inner.has_ui {
-            // Render-ACK watchdog (2400ms)
+            // Render-ACK watchdog (4500ms)
             let handle_for_ack = self.clone();
             let id_for_ack = id.clone();
             self.inner.rt_handle.spawn(async move {
@@ -500,7 +506,7 @@ impl NotifierHandle {
                 }
             });
 
-            self.emit_ui(NotifierUiCommand::ShowToast(payload));
+            self.emit_ui(NotifierUiCommand::ShowToast(Box::new(payload)));
         }
 
         base_result
@@ -1073,8 +1079,10 @@ mod tests {
 
     #[tokio::test]
     async fn headless_http_health_notify_events_and_dismiss() {
-        let mut settings = AppSettings::default();
-        settings.desktop_notification_volume = 90;
+        let settings = AppSettings {
+            desktop_notification_volume: 90,
+            ..AppSettings::default()
+        };
         let (notifier, port, shutdown) = NotifierHandle::start(0, settings, None).await.unwrap();
 
         let (st, health) = raw_http(port, "GET", "/health", None).await;
@@ -1222,6 +1230,104 @@ mod tests {
         let text = String::from_utf8_lossy(&resp);
         assert!(text.starts_with("HTTP/1.1 403"), "{text}");
         assert!(!text.to_ascii_lowercase().contains("access-control-allow-origin"));
+
+        let _ = shutdown.send(());
+    }
+
+    #[tokio::test]
+    async fn click_routing_separates_browser_and_internal_approvals_and_prunes_delivery_order() {
+        let cmds: Arc<Mutex<Vec<NotifierUiCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let cmds_c = Arc::clone(&cmds);
+        let sink: UiSink = Arc::new(move |cmd| {
+            cmds_c.lock().unwrap().push(cmd);
+        });
+        let (notifier, _port, shutdown) =
+            NotifierHandle::start(0, AppSettings::default(), Some(sink))
+                .await
+                .unwrap();
+
+        // 1. Browser chat toast click -> FocusBrowserWindow, never FocusInternalApproval
+        let b_res = notifier.notify(NotifyRequest {
+            event_id: Some("evt-browser-1".to_string()),
+            kind: Some("approval".to_string()),
+            platform: Some("Gemini".to_string()),
+            has_tab_target: Some(true),
+            browser_process: Some("chrome".to_string()),
+            tab_title: Some("Gemini Chat".to_string()),
+            ..NotifyRequest::default()
+        });
+        let b_id = b_res["id"].as_str().unwrap().to_string();
+        notifier.handle_clicked(&b_id);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+
+        {
+            let list = cmds.lock().unwrap();
+            assert!(
+                list.iter().any(|c| matches!(
+                    c,
+                    NotifierUiCommand::FocusBrowserWindow {
+                        browser_process,
+                        tab_title,
+                        platform
+                    } if browser_process == "chrome" && tab_title == "Gemini Chat" && platform == "Gemini"
+                )),
+                "browser toast click should emit FocusBrowserWindow"
+            );
+            assert!(
+                !list
+                    .iter()
+                    .any(|c| matches!(c, NotifierUiCommand::FocusInternalApproval { .. })),
+                "browser toast click must not emit FocusInternalApproval"
+            );
+        }
+
+        // 2. Internal approval toast click -> FocusInternalApproval
+        let i_res = notifier.notify(NotifyRequest {
+            event_id: Some("evt-internal-1".to_string()),
+            kind: Some("internal-approval".to_string()),
+            instance_id: Some("inst-42".to_string()),
+            approval_id: Some("apr-9".to_string()),
+            ..NotifyRequest::default()
+        });
+        let i_id = i_res["id"].as_str().unwrap().to_string();
+        notifier.handle_clicked(&i_id);
+
+        {
+            let list = cmds.lock().unwrap();
+            assert!(
+                list.iter().any(|c| matches!(
+                    c,
+                    NotifierUiCommand::FocusInternalApproval {
+                        instance_id,
+                        approval_id
+                    } if instance_id == "inst-42" && approval_id == "apr-9"
+                )),
+                "internal-approval click should emit FocusInternalApproval"
+            );
+        }
+
+        // 3. TTL expiry prunes both delivery_records AND delivery_order
+        {
+            let mut st = notifier.inner.state.lock().unwrap();
+            if let Some(entry) = st.delivery_records.get_mut("evt-browser-1") {
+                entry.at_ms = 0;
+            }
+        }
+        let _ = notifier.notify(NotifyRequest {
+            event_id: Some("evt-fresh-1".to_string()),
+            kind: Some("info".to_string()),
+            ..NotifyRequest::default()
+        });
+        {
+            let st = notifier.inner.state.lock().unwrap();
+            assert!(!st.delivery_records.contains_key("evt-browser-1"));
+            assert!(
+                !st.delivery_order.iter().any(|k| k == "evt-browser-1"),
+                "expired event_id should be pruned from delivery_order"
+            );
+            assert!(st.delivery_records.contains_key("evt-fresh-1"));
+            assert!(st.delivery_order.iter().any(|k| k == "evt-fresh-1"));
+        }
 
         let _ = shutdown.send(());
     }

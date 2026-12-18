@@ -538,11 +538,13 @@ fn parse_tools_array(val: Option<&Value>) -> Vec<ExternalToolDef> {
 // 1. Stdio External MCP Client
 // ==========================================
 
+type PendingRpcMap = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
 struct StdioMcpClient {
     config: ExternalMcpConfig,
     child: Option<Child>,
     stdin_tx: Option<mpsc::UnboundedSender<String>>,
-    pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    pending: PendingRpcMap,
     next_id: u64,
     tools: Vec<ExternalToolDef>,
     connected: bool,
@@ -620,7 +622,8 @@ impl StdioMcpClient {
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         let mut child_env: HashMap<String, String> = std::env::vars()
             .filter(|(k, _)| !is_reserved_env(k))
@@ -1144,12 +1147,10 @@ impl OpenAiHttpClient {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                if self.config.model.is_empty() {
-                    None
-                } else {
-                    Some(self.config.model.as_str())
-                }
+            .or(if self.config.model.is_empty() {
+                None
+            } else {
+                Some(self.config.model.as_str())
             })
             .unwrap_or("")
             .to_string();
@@ -1169,12 +1170,10 @@ impl OpenAiHttpClient {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                if self.config.system_prompt.is_empty() {
-                    None
-                } else {
-                    Some(self.config.system_prompt.as_str())
-                }
+            .or(if self.config.system_prompt.is_empty() {
+                None
+            } else {
+                Some(self.config.system_prompt.as_str())
             });
         if let Some(s) = sys {
             messages.push(json!({ "role": "system", "content": s }));
@@ -1232,6 +1231,7 @@ impl OpenAiHttpClient {
 // 4. Unified McpHub
 // ==========================================
 
+#[allow(clippy::large_enum_variant)]
 enum ExternalClient {
     Stdio(StdioMcpClient),
     Http(HttpMcpClient),

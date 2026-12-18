@@ -148,13 +148,10 @@ pub fn relative_path(base: &Path, target: &Path) -> Option<PathBuf> {
 
 pub fn find_owning_folder(abs_path: &Path, active_folders: &[PathBuf]) -> Option<PathBuf> {
     let mut sorted = active_folders.to_vec();
-    sorted.sort_by(|a, b| b.to_string_lossy().len().cmp(&a.to_string_lossy().len()));
-    for folder in sorted {
-        if relative_path(&folder, abs_path).is_some() {
-            return Some(folder);
-        }
-    }
-    None
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.to_string_lossy().len()));
+    sorted
+        .into_iter()
+        .find(|folder| relative_path(folder, abs_path).is_some())
 }
 
 pub fn is_inside_folders(abs_path: &Path, active_folders: &[PathBuf]) -> bool {

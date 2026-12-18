@@ -549,11 +549,20 @@ async function refreshWorkspaceIntel(folderOrFolders) {
   try {
     const intel = await window.latchApi.getWorkspaceIntel(folderOrFolders);
     if (intel) {
-      state.intelCache = intel;
+      const fallbackFolder = Array.isArray(folderOrFolders)
+        ? (folderOrFolders.length > 1 ? 'all' : String(folderOrFolders[0] || ''))
+        : String(folderOrFolders || '');
+      state.intelCache = {
+        folder: typeof intel.folder === 'string' ? intel.folder : (typeof intel.projectDir === 'string' && !Array.isArray(folderOrFolders) ? intel.projectDir : fallbackFolder),
+        folders: Array.isArray(intel.folders) ? intel.folders : (Array.isArray(folderOrFolders) ? folderOrFolders : (fallbackFolder ? [fallbackFolder] : [])),
+        git: intel.git || null,
+        rules: Array.isArray(intel.rules) ? intel.rules : [],
+        skills: Array.isArray(intel.skills) ? intel.skills : []
+      };
       renderIntelTab();
       const inst = getSelectedInstance();
-      if (inst && typeof folderOrFolders === 'string' && inst.projectDir.toLowerCase() === folderOrFolders.toLowerCase()) {
-        renderHeaderGitBadge(intel.git);
+      if (inst && typeof folderOrFolders === 'string' && String(inst.projectDir || '').toLowerCase() === folderOrFolders.toLowerCase()) {
+        renderHeaderGitBadge(state.intelCache.git);
       }
     }
   } catch (e) {}
@@ -789,7 +798,9 @@ function renderHeaderAndConnection(inst) {
     ? `${activeFolders.length} active folder${activeFolders.length === 1 ? '' : 's'}${disabledFolders.length ? ` (${disabledFolders.length} disabled)` : ''} · ${activeFolders.map((f) => folderLabel(f)).join(', ')}`
     : viewedFolder;
 
-  const git = (inst.folderGit && inst.folderGit[viewedFolder]) || (state.intelCache.folder.toLowerCase() === viewedFolder.toLowerCase() ? state.intelCache.git : null);
+  const viewedLower = String(viewedFolder || '').toLowerCase();
+  const cachedFolderLower = String((state.intelCache && state.intelCache.folder) || '').toLowerCase();
+  const git = (inst.folderGit && inst.folderGit[viewedFolder]) || (viewedLower && cachedFolderLower === viewedLower ? state.intelCache.git : null);
   renderHeaderGitBadge(git);
 
   // Live Agent Activity indicator
@@ -4548,11 +4559,16 @@ window.latchApi.onGlobalStatus((msg) => {
   if (!msg) bar.classList.add('hidden');
   else { bar.textContent = msg; bar.classList.remove('hidden'); }
 });
+let pendingFocusInstanceId = null;
 if (typeof window.latchApi.onFocusInstance === 'function') {
   window.latchApi.onFocusInstance(({ instanceId }) => {
     if (!instanceId) return;
     const found = state.instances.find((i) => i.id === instanceId);
-    if (!found) return;
+    if (!found) {
+      pendingFocusInstanceId = instanceId;
+      return;
+    }
+    pendingFocusInstanceId = null;
     state.viewMode = 'instance';
     state.selectedId = found.id;
     state.folderFilter = 'all';
@@ -4567,31 +4583,49 @@ if (window.matchMedia) {
 }
 
 (async () => {
-  const [settings, instances, archived] = await Promise.all([
-    window.latchApi.getSettings(),
-    window.latchApi.listInstances(),
-    window.latchApi.listArchivedConversations()
-  ]);
-  state.settings = { ...state.settings, ...settings };
-  state.instances = Array.isArray(instances) ? instances : [];
-  state.archived = Array.isArray(archived) ? archived : [];
-  if (state.instances.length > 0) {
-    const first = state.instances[0];
-    state.selectedId = first.id;
-    state.folderFilter = 'all';
-    await refreshIntelForCurrentFilter(first);
-    // Start with the right preview panel collapsed on narrow windows so the main workspace always has priority
+  try {
+    const [settings, instances, archived] = await Promise.all([
+      window.latchApi.getSettings(),
+      window.latchApi.listInstances(),
+      window.latchApi.listArchivedConversations()
+    ]);
+    state.settings = { ...state.settings, ...(settings || {}) };
+    state.instances = Array.isArray(instances) ? instances : [];
+    state.archived = Array.isArray(archived) ? archived : [];
     const isNarrow = window.innerWidth < 1120;
-    const pinnedSet = getPinnedIdsSet(first);
-    const pinnedConv = (first.conversations || []).find((c) => pinnedSet.has(c.id)) || null;
-    const latestConv = pinnedConv || (first.conversations || [])[0];
-    if (latestConv) {
-      await openConversationPreview(first, latestConv, 'md');
+    if (state.instances.length > 0) {
+      const target =
+        (pendingFocusInstanceId && state.instances.find((i) => i.id === pendingFocusInstanceId)) ||
+        state.instances[0];
+      pendingFocusInstanceId = null;
+      state.selectedId = target.id;
+      state.folderFilter = 'all';
+      if (isNarrow) state.rightCollapsed = true;
     }
-    if (isNarrow) state.rightCollapsed = true;
+    initSidebarResizers();
+    renderAll();
+
+    if (state.instances.length > 0) {
+      const first = getSelectedInstance() || state.instances[0];
+      refreshIntelForCurrentFilter(first).catch(() => {});
+      const pinnedSet = getPinnedIdsSet(first);
+      const pinnedConv = (first.conversations || []).find((c) => pinnedSet.has(c.id)) || null;
+      const latestConv = pinnedConv || (first.conversations || [])[0];
+      if (latestConv) {
+        await openConversationPreview(first, latestConv, 'md').catch(() => {});
+        if (isNarrow) {
+          state.rightCollapsed = true;
+          syncSidebarLayout();
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Latch UI boot failed:', err);
+    try {
+      initSidebarResizers();
+      renderAll();
+    } catch (_ignored) {}
   }
-  initSidebarResizers();
-  renderAll();
   setTimeout(() => checkRotationReminder(), 1200);
   setInterval(() => checkRotationReminder(), 6 * 60 * 60 * 1000);
 })();

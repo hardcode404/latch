@@ -14,7 +14,9 @@ pub use ext_sync::{
     detect_chromium_browsers, discover_source_extension_dir, get_chrome_extension_info,
     open_browser_extensions_page, sync_chrome_extension,
 };
-pub use instances::{CoreEvent, EventSink, InstanceConfig, InstanceManager};
+pub use instances::{
+    CoreEvent, EventSink, InstanceConfig, InstanceManager, StorageHygieneReport,
+};
 pub use lan_server::{hash_password, verify_password, LanControlHandle};
 pub use notifier::{
     sanitize_browser_process, sanitize_kind, sanitize_preset, NotifierHandle, NotifierUiCommand,

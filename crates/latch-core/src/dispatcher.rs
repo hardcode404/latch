@@ -15,7 +15,7 @@ pub enum CoreAction {
     None,
     SetZoom(f64),
     ThemeChanged(String),
-    ShowToast(ToastPayload),
+    ShowToast(Box<ToastPayload>),
 }
 
 #[derive(Debug, Clone)]
@@ -483,7 +483,12 @@ impl CoreState {
                 DispatchOutcome::ok(id, mgr.rotate_tailscale_hostname(custom).await)
             }
             "latch:get-workspace-intel" => {
-                DispatchOutcome::ok(id, mgr.get_workspace_intel(&first))
+                let mgr_bg = mgr.clone();
+                let arg = first.clone();
+                let res = tokio::task::spawn_blocking(move || mgr_bg.get_workspace_intel(&arg))
+                    .await
+                    .unwrap_or_else(|_| json!({ "folder": "", "folders": [], "git": null, "rules": [], "skills": [] }));
+                DispatchOutcome::ok(id, res)
             }
             "latch:save-rule-file" => {
                 let fp = first.get("folderPath").and_then(Value::as_str).unwrap_or("");
@@ -927,10 +932,10 @@ fn open_path_os(target: &str) -> std::io::Result<()> {
             )
         };
         if (rc as isize) <= 32 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("ShellExecuteW failed with code {}", rc as isize),
-            ));
+            return Err(std::io::Error::other(format!(
+                "ShellExecuteW failed with code {}",
+                rc as isize
+            )));
         }
     }
     #[cfg(target_os = "macos")]

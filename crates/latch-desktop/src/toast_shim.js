@@ -23,6 +23,27 @@
     };
   }
 
+  const chunkBuffers = new Map();
+
+  window.__latchChunk = function (chunkId, part) {
+    let arr = chunkBuffers.get(chunkId);
+    if (!arr) {
+      arr = [];
+      chunkBuffers.set(chunkId, arr);
+    }
+    arr.push(String(part || ''));
+  };
+
+  window.__latchChunkEnd = function (chunkId, fnName) {
+    const arr = chunkBuffers.get(chunkId);
+    chunkBuffers.delete(chunkId);
+    if (!arr) return;
+    const joined = arr.join('');
+    if (fnName === '__latchToastEmit') {
+      window.__latchToastEmit(joined);
+    }
+  };
+
   window.__latchToastEmit = function (rawJson) {
     let evt;
     try {
