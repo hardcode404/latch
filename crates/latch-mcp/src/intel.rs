@@ -182,6 +182,7 @@ fn scan_skill_dir(
     let Ok(entries) = fs::read_dir(&canon_root) else {
         return;
     };
+    let allow_external_link = scope == "user";
     for entry in entries.flatten() {
         let ent_name = entry.file_name().to_string_lossy().into_owned();
         if ent_name.starts_with('.') {
@@ -191,15 +192,23 @@ fn scan_skill_dir(
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_symlink() {
-            continue;
-        }
+        let (is_dir, is_file) = if ft.is_symlink() {
+            if !allow_external_link {
+                continue;
+            }
+            let Ok(target_meta) = fs::metadata(&full) else {
+                continue;
+            };
+            (target_meta.is_dir(), target_meta.is_file())
+        } else {
+            (ft.is_dir(), ft.is_file())
+        };
         let fallback_name = ent_name
             .strip_suffix(".md")
             .or_else(|| ent_name.strip_suffix(".MD"))
             .unwrap_or(&ent_name)
             .to_string();
-        let skill_file = if ft.is_dir() {
+        let skill_file = if is_dir {
             let cand = full.join("SKILL.md");
             let alt = full.join("skill.md");
             if cand.is_file() {
@@ -209,7 +218,7 @@ fn scan_skill_dir(
             } else {
                 None
             }
-        } else if ft.is_file()
+        } else if is_file
             && ent_name.to_ascii_lowercase().ends_with(".md")
             && !ent_name.eq_ignore_ascii_case("readme.md")
         {
@@ -223,8 +232,9 @@ fn scan_skill_dir(
         let Ok(canon_file) = fs::canonicalize(&skill_file) else {
             continue;
         };
-        // Refuse symlinked/junctioned skill dirs or SKILL.md files escaping the skill root.
-        if !canon_file.starts_with(&canon_root) {
+        // Refuse symlinked/junctioned skill dirs or SKILL.md files escaping the skill root
+        // for project skills; user-scoped roots routinely link across agent skill folders.
+        if !allow_external_link && !canon_file.starts_with(&canon_root) {
             continue;
         }
         let Ok(meta) = fs::metadata(&canon_file) else {
@@ -344,9 +354,14 @@ pub fn read_skill_content(
     let mut matched = skills.into_iter().find(|s| {
         s.id == q || s.name.eq_ignore_ascii_case(&q) || s.file_path.eq_ignore_ascii_case(&q)
     })?;
-    let canon_root = fs::canonicalize(&matched.source_dir).ok()?;
     let canon_file = fs::canonicalize(&matched.file_path).ok()?;
-    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+    if matched.scope != "user" {
+        let canon_root = fs::canonicalize(&matched.source_dir).ok()?;
+        if !canon_file.starts_with(&canon_root) {
+            return None;
+        }
+    }
+    if !canon_file.is_file() {
         return None;
     }
     let meta = fs::metadata(&canon_file).ok()?;
@@ -984,6 +999,65 @@ mod tests {
             assert!(!skills.iter().any(|s| s.id == "evil-skill"));
         }
 
+        // Symlinked/junctioned directory skills in user-scoped roots MUST be discovered and readable,
+        // while the same directory link inside a project skill root MUST stay blocked.
+        let external_skill_dir = base.join("external_skills").join("linked-user-skill");
+        fs::create_dir_all(&external_skill_dir).unwrap();
+        fs::write(
+            external_skill_dir.join("SKILL.md"),
+            "---\nname: linked-user-skill\ndescription: Linked user desc\n---\nLinked user body\n",
+        )
+        .unwrap();
+        let make_dir_link = |target: &Path, link: &Path| -> bool {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                    return true;
+                }
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
+        };
+        let user_dir_link = user_dir.join("linked-user-skill");
+        let proj_dir_link = proj.join(".latch").join("skills").join("linked-proj-skill");
+        let linked_user_dir = make_dir_link(&external_skill_dir, &user_dir_link);
+        let linked_proj_dir = make_dir_link(&external_skill_dir, &proj_dir_link);
+        let extra_dirs = vec![user_dir.to_string_lossy().into_owned()];
+        if linked_user_dir {
+            let skills = discover_skills(std::slice::from_ref(&proj), &extra_dirs);
+            let hit = skills
+                .iter()
+                .find(|s| s.id == "linked-user-skill")
+                .expect("user-scoped linked skill dir should be discovered");
+            assert_eq!(hit.scope, "user");
+            assert_eq!(hit.description, "Linked user desc");
+            let loaded = read_skill_content(
+                "linked-user-skill",
+                std::slice::from_ref(&proj),
+                &extra_dirs,
+            )
+            .expect("user-scoped linked skill dir should be readable");
+            assert!(loaded.content.unwrap().contains("Linked user body"));
+        }
+        if linked_proj_dir {
+            let skills = discover_skills(std::slice::from_ref(&proj), &[]);
+            assert!(!skills.iter().any(|s| s.id == "linked-proj-skill" || s.id == "linked-user-skill"));
+        }
+
+        let _ = fs::remove_dir(&user_dir_link);
+        let _ = fs::remove_dir(&proj_dir_link);
         let _ = fs::remove_dir_all(&base);
     }
 

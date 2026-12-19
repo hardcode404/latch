@@ -1120,6 +1120,7 @@ fn discover_skills_entries(folders: &[String], extra_dirs: &[String]) -> Vec<(Va
 
     let mut by_id: HashMap<String, (Value, PathBuf)> = HashMap::new();
     for (root, scope, proj_folder) in skill_roots {
+        let allow_external_link = scope == "user";
         let Ok(canon_root) = fs::canonicalize(&root) else {
             continue;
         };
@@ -1138,8 +1139,11 @@ fn discover_skills_entries(folders: &[String], extra_dirs: &[String]) -> Vec<(Va
             let Ok(canon_file) = fs::canonicalize(&skill_md) else {
                 continue;
             };
-            // Refuse symlinked skill directories or SKILL.md files that escape the skill root.
-            if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+            // Refuse symlinked/junctioned skill dirs or SKILL.md files that escape the skill root
+            // for project skills; user-scoped roots routinely link across agent skill folders.
+            if (!allow_external_link && !canon_file.starts_with(&canon_root))
+                || !canon_file.is_file()
+            {
                 continue;
             }
             let id = p
@@ -1194,8 +1198,12 @@ pub fn read_skill_detail(folders: &[String], extra_dirs: &[String], skill_id: &s
             .unwrap_or(false)
     })?;
     let path = found.get("path").and_then(Value::as_str)?;
+    let scope = found
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("project");
     let canon_file = fs::canonicalize(path).ok()?;
-    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+    if (scope != "user" && !canon_file.starts_with(&canon_root)) || !canon_file.is_file() {
         return None;
     }
     let content = fs::read_to_string(&canon_file).ok()?;
@@ -1351,5 +1359,86 @@ mod tests {
         assert!(!inflight.contains(&resolve_path_string(&non_repo_str).to_lowercase()));
 
         let _ = fs::remove_dir_all(&non_repo);
+    }
+
+    #[test]
+    fn discover_skills_allows_user_links_and_blocks_project_links() {
+        fn make_dir_link(target: &Path, link: &Path) -> bool {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                    return true;
+                }
+                Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("latch-skill-links-{}", generate_auth_token()));
+        let outside_skill = tmp.join("external-repo").join("shared-skill");
+        let user_root = tmp.join("user-skills");
+        let proj_root = tmp.join("project");
+        let proj_skills = proj_root.join(".agents").join("skills");
+        fs::create_dir_all(&outside_skill).unwrap();
+        fs::create_dir_all(&user_root).unwrap();
+        fs::create_dir_all(&proj_skills).unwrap();
+        fs::write(
+            outside_skill.join("SKILL.md"),
+            "---\nname: shared-skill\ndescription: Linked from external folder\n---\nExternal body\n",
+        )
+        .unwrap();
+
+        let user_link = user_root.join("shared-user-link");
+        let proj_link = proj_skills.join("shared-proj-link");
+        let linked_user = make_dir_link(&outside_skill, &user_link);
+        let linked_proj = make_dir_link(&outside_skill, &proj_link);
+
+        let folders = vec![proj_root.to_string_lossy().into_owned()];
+        let extra = vec![user_root.to_string_lossy().into_owned()];
+        let skills = discover_skills(&folders, &extra);
+
+        if linked_user {
+            let hit = skills
+                .iter()
+                .find(|s| s.get("id").and_then(Value::as_str) == Some("shared-user-link"))
+                .expect("user-scoped linked skill should be discovered");
+            assert_eq!(hit.get("scope").and_then(Value::as_str), Some("user"));
+            assert_eq!(
+                hit.get("description").and_then(Value::as_str),
+                Some("Linked from external folder")
+            );
+            let detail = read_skill_detail(&folders, &extra, "shared-user-link")
+                .expect("user-scoped linked skill detail should be readable");
+            assert!(detail
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .contains("External body"));
+        }
+        if linked_proj {
+            assert!(
+                !skills
+                    .iter()
+                    .any(|s| s.get("id").and_then(Value::as_str) == Some("shared-proj-link")),
+                "project-scoped linked skill escaping skill root must remain blocked"
+            );
+            assert!(read_skill_detail(&folders, &extra, "shared-proj-link").is_none());
+        }
+
+        let _ = fs::remove_dir(&user_link);
+        let _ = fs::remove_dir(&proj_link);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
