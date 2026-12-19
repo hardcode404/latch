@@ -121,19 +121,26 @@
   const MEDIA_OR_MIC_ANCESTOR_SELECTOR = [
     'audio',
     'video',
-    '[class*="audio"]',
-    '[class*="player"]',
-    '[class*="tts"]',
-    '[class*="dictat"]',
-    '[class*="record"]',
-    '[class*="mic"]',
-    '[class*="voice"]',
-    '[class*="speech"]',
-    '[class*="waveform"]',
-    '[class*="live-mode"]',
+    'speech-dictation-mic-button',
+    'tts-control',
+    'audio-player',
     '.mic-button',
     '.live-button',
-    '.speech-dictation-mic-button'
+    '.speech-dictation-mic-button',
+    '.audio-player',
+    '.tts-controls',
+    '.voice-controls',
+    '.waveform-container',
+    '.live-mode-controls'
+  ].join(', ');
+
+  const COMPOSER_BOUNDARY_SELECTOR = [
+    '.send-button-container',
+    '.input-area-container',
+    'input-area-v2',
+    'form',
+    'main',
+    '[role="main"]'
   ].join(', ');
 
   const NON_CHAT_SEGMENT_RE = /^(settings|gems?|mystuff|saved-info|scheduled|apps|extensions|updates|faq|usage|subscriptions?|download|help|about|discover|library|projects?|explore|codex|gpts|recents|artifacts|upgrade|share|edit|view|new|create)$/i;
@@ -179,6 +186,7 @@
 
   let lastScanAt = 0;
   let lastContentMutationAt = 0;
+  let lastAssistantMutationAt = 0;
   let microtaskScheduled = false;
   let scanTimer = null;
   let settleTimer = null;
@@ -296,6 +304,7 @@
       if (navGraceTimer) { clearTimeout(navGraceTimer); navGraceTimer = null; }
       lastRouteChangeAt = now;
       lastContentMutationAt = 0;
+      lastAssistantMutationAt = 0;
       structureDirty = true;
     }
   }
@@ -641,9 +650,27 @@
     return false;
   }
 
+  function hasMicOrMediaToken(raw) {
+    if (!raw) return false;
+    return MIC_OR_MEDIA_RE.test(String(raw).replace(/[-_]+/g, ' '));
+  }
+
   function isMicOrMediaControl(btn, aria, title, cls, testId) {
-    if (btn && btn.closest && btn.closest(MEDIA_OR_MIC_ANCESTOR_SELECTOR)) return true;
-    return MIC_OR_MEDIA_RE.test(`${aria} ${title} ${cls} ${testId}`);
+    if (hasMicOrMediaToken(`${aria} ${title} ${cls} ${testId}`)) return true;
+    if (!btn) return false;
+    if (btn.closest && btn.closest(MEDIA_OR_MIC_ANCESTOR_SELECTOR)) return true;
+    // Walk nearby non-composer ancestors using token boundaries so layout classes like
+    // "dynamic-theme" or composer-level flags like "has-mic-button" never mask a stop button.
+    let cur = btn.parentElement;
+    for (let depth = 0; depth < 6 && cur && cur.nodeType === Node.ELEMENT_NODE && cur !== document.body && cur !== document.documentElement; depth++) {
+      if (cur.matches && cur.matches(COMPOSER_BOUNDARY_SELECTOR)) break;
+      const curCls = typeof cur.className === 'string' ? cur.className : '';
+      const curTestId = (cur.getAttribute && (cur.getAttribute('data-testid') || cur.getAttribute('data-test-id'))) || '';
+      const curTag = String(cur.tagName || '');
+      if (hasMicOrMediaToken(`${curTag} ${curCls} ${curTestId}`)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
   }
 
   function detectStreamingButton(buttons, platform) {
@@ -671,11 +698,12 @@
 
       // Gemini send-button transforms into a stop button (class="send-button stop" / .stop-icon / fonticon="stop")
       if (platform === 'Gemini') {
-        const isSendBtn = clsTokens.includes('send-button') || Boolean(btn.closest && btn.closest('.send-button-container'));
+        const isSendBtn = clsTokens.includes('send-button') || Boolean(btn.closest && btn.closest('.send-button-container, .input-area-container'));
         if (isSendBtn) {
           if (
             clsTokens.includes('stop') ||
             clsTokens.includes('stop-button') ||
+            clsTokens.some(t => /^stop[-_]?(response|generating|streaming|btn|button|icon)$/.test(t)) ||
             aria === 'stop' ||
             title === 'stop' ||
             hasVisibleStopIcon(btn)
@@ -880,11 +908,19 @@
     }
 
     const inNavGrace = now - lastRouteChangeAt < NAV_GRACE_MS;
+    const pendingAssistantAt = (!inNavGrace && lastAssistantMutationAt > 0 && now - lastAssistantMutationAt <= 250)
+      ? lastAssistantMutationAt
+      : 0;
+    lastAssistantMutationAt = 0;
 
     if (hasActivePrompt) {
       if (!turnId || phase === 'finished') {
         resetTurnState(now, false);
         turnId = crypto.randomUUID();
+        if (pendingAssistantAt) {
+          turnHasOutput = true;
+          turnLastMutationAt = pendingAssistantAt;
+        }
       }
       if (state.streaming && !inNavGrace) {
         if (!streamingFirstSeenAt) streamingFirstSeenAt = now;
@@ -900,6 +936,10 @@
       if (!turnId || phase === 'finished') {
         resetTurnState(now, false);
         turnId = crypto.randomUUID();
+        if (pendingAssistantAt) {
+          turnHasOutput = true;
+          turnLastMutationAt = pendingAssistantAt;
+        }
       }
       if (!streamingFirstSeenAt) streamingFirstSeenAt = now;
       streamingHits += 1;
@@ -1045,7 +1085,11 @@
                 turnLastMutationAt = now;
               }
             } else {
-              break;
+              if (inNavGrace) break;
+              if (info.isAssistant && (!turnId || phase === 'finished')) {
+                lastAssistantMutationAt = now;
+                break;
+              }
             }
           }
         }

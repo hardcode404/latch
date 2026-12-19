@@ -773,9 +773,137 @@ function testContentScenarios() {
     assert.equal(s.quietMs, 0);
     h.cleanup();
   }
+
+  // Scenario 16: Single-batch reply inserting stop button + assistant output together still fires done,
+  // while an idle assistant mutation prior to a later stop button does NOT carry over.
+  {
+    const h = createHarness({ pathname: '/app/chat-single-batch' });
+    const wrap = h.el('div', { attrs: { class: 'send-button-container' } });
+    h.main.appendChild(wrap);
+    h.advanceBy(1500);
+
+    // Idle assistant mutation with no stop button must be cleared by the scan
+    const oldResp = h.el('model-response', { text: 'Stale reply' });
+    h.main.appendChild(oldResp);
+    h.mutate([{ type: 'childList', target: h.main, addedNodes: [oldResp], removedNodes: [] }]);
+    h.advanceBy(100);
+    const idleSnap = h.pingScan();
+    assert.equal(idleSnap.phase, 'idle');
+
+    // Now stop button + brand-new assistant response arrive in the same mutation batch
+    const stopBtn = h.el('button', { attrs: { class: 'send-button stop', 'aria-label': 'Stop response' } });
+    const newResp = h.el('model-response', { text: 'OK.' });
+    wrap.appendChild(stopBtn);
+    h.main.appendChild(newResp);
+    h.mutate([
+      { type: 'childList', target: wrap, addedNodes: [stopBtn], removedNodes: [] },
+      { type: 'childList', target: h.main, addedNodes: [newResp], removedNodes: [] }
+    ]);
+    const s1 = h.pingScan();
+    assert.equal(s1.phase, 'working');
+    assert.equal(s1.hasTurnOutput, true, 'single-batch assistant output must attach to the new turn');
+    assert.equal(s1.sawStreaming, true);
+
+    stopBtn.remove();
+    const s2 = h.pingScan();
+    assert.equal(s2.phase, 'settling');
+    h.advanceBy(3400);
+    const s3 = h.pingScan();
+    assert.deepEqual(feedThroughNotifier([s1, s2, s3]).doneEvents, ['done-' + s1.turnId]);
+    h.cleanup();
+  }
+
+  // Scenario 17: Stale assistant mutation (>250ms before stop button) must NOT bleed into a later zero-output turn
+  {
+    const h = createHarness({ pathname: '/app/chat-stale-assistant' });
+    const wrap = h.el('div', { attrs: { class: 'send-button-container' } });
+    h.main.appendChild(wrap);
+    h.advanceBy(1500);
+
+    const stale = h.el('model-response', { text: 'Stale reply' });
+    h.main.appendChild(stale);
+    h.mutate([{ type: 'childList', target: h.main, addedNodes: [stale], removedNodes: [] }]);
+    h.advanceBy(400);
+
+    const stopBtn = h.el('button', { attrs: { class: 'send-button stop', 'aria-label': 'Stop response' } });
+    wrap.appendChild(stopBtn);
+    h.mutate([{ type: 'childList', target: wrap, addedNodes: [stopBtn], removedNodes: [] }]);
+    const s = h.pingScan();
+    assert.equal(s.phase, 'working');
+    assert.equal(s.hasTurnOutput, false, 'stale assistant mutation (>250ms old) must not bleed into next turn');
+    h.cleanup();
+  }
+
+  // Scenario 18: Substring-matching ancestors ("dynamic-theme") and composer-level mic flags must NOT
+  // block a Gemini stop button (including .input-area-container fallback), while real media/mic
+  // control wrappers remain ignored.
+  {
+    const h = createHarness({ pathname: '/app/chat-dynamic-theme' });
+    const themeRoot = h.el('div', { attrs: { class: 'dynamic-theme academic-shell' } });
+    const area = h.el('div', { attrs: { class: 'input-area-container has-mic-button' } });
+    const sendWrap = h.el('div', { attrs: { class: 'send-button-container voice-enabled' } });
+    const mediaWrap = h.el('div', { attrs: { class: 'audio-player-wrapper' } });
+    const dictationWrap = h.el('div', { attrs: { class: 'speech-dictation-container' } });
+    mediaWrap.appendChild(h.el('button', { attrs: { 'aria-label': 'Stop' } }));
+    dictationWrap.appendChild(h.el('button', { attrs: { 'aria-label': 'Stop' } }));
+    area.appendChild(dictationWrap);
+    area.appendChild(sendWrap);
+    themeRoot.appendChild(mediaWrap);
+    themeRoot.appendChild(area);
+    h.main.appendChild(themeRoot);
+    h.advanceBy(1500);
+
+    // Real media/dictation wrappers still stay idle
+    assert.equal(h.pingScan().phase, 'idle', 'audio-player and speech-dictation wrappers must remain ignored');
+
+    // Icon-only / "Stop" button inside .send-button-container under dynamic-theme + has-mic-button must trigger
+    const stopBtn = h.el('button', { attrs: { class: 'send-button stop', 'aria-label': 'Stop' } });
+    sendWrap.appendChild(stopBtn);
+    h.mutate([{ type: 'childList', target: sendWrap, addedNodes: [stopBtn], removedNodes: [] }]);
+    const s1 = h.pingScan();
+    assert.equal(s1.phase, 'working', 'dynamic-theme / has-mic-button ancestors must not block stop button');
+    assert.equal(s1.workingReason, 'stop-btn');
+
+    // Button directly inside .input-area-container with stop-btn class token must also trigger
+    stopBtn.remove();
+    const areaStopBtn = h.el('button', { attrs: { class: 'mdc-icon-button stop-btn', 'aria-label': 'Stop' } });
+    area.appendChild(areaStopBtn);
+    h.mutate([
+      { type: 'childList', target: sendWrap, addedNodes: [], removedNodes: [stopBtn] },
+      { type: 'childList', target: area, addedNodes: [areaStopBtn], removedNodes: [] }
+    ]);
+    const s2 = h.pingScan();
+    assert.equal(s2.phase, 'working', 'stop-btn directly inside .input-area-container must trigger');
+    h.cleanup();
+  }
+
+  // Scenario 19: Non-assistant content mutation earlier in the same idle batch must NOT mask
+  // a later assistant response mutation for single-batch attachment.
+  {
+    const h = createHarness({ pathname: '/app/chat-batch-order' });
+    const wrap = h.el('div', { attrs: { class: 'send-button-container' } });
+    h.main.appendChild(wrap);
+    h.advanceBy(1500);
+
+    const statusChip = h.el('div', { text: 'Status updated' });
+    const stopBtn = h.el('button', { attrs: { class: 'send-button stop', 'aria-label': 'Stop response' } });
+    const newResp = h.el('model-response', { text: 'Done.' });
+    h.main.appendChild(statusChip);
+    wrap.appendChild(stopBtn);
+    h.main.appendChild(newResp);
+    h.mutate([
+      { type: 'childList', target: h.main, addedNodes: [statusChip], removedNodes: [] },
+      { type: 'childList', target: wrap, addedNodes: [stopBtn], removedNodes: [] },
+      { type: 'childList', target: h.main, addedNodes: [newResp], removedNodes: [] }
+    ]);
+    const s1 = h.pingScan();
+    assert.equal(s1.phase, 'working');
+    assert.equal(s1.hasTurnOutput, true, 'earlier non-assistant mutation must not mask assistant output in same batch');
+    h.cleanup();
+  }
 }
 
 testVersionParityAndSyntax();
 testNotifierStateRules();
 testContentScenarios();
-console.log('PASS: all notifier state, syntax, version parity, and 15 content.js regression scenarios passed.');
+console.log('PASS: all notifier state, syntax, version parity, and 19 content.js regression scenarios passed.');
