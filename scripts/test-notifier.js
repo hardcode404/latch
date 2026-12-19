@@ -901,9 +901,149 @@ function testContentScenarios() {
     assert.equal(s1.hasTurnOutput, true, 'earlier non-assistant mutation must not mask assistant output in same batch');
     h.cleanup();
   }
+
+  function collectApprovalDeliveries(snaps) {
+    let prev = null;
+    const delivered = [];
+    for (const s of snaps) {
+      const next = VBNotifierState.reconcile(prev, s, s.timestamp);
+      if (!next) continue;
+      for (const [id, ev] of Object.entries(next.events)) {
+        if (ev.kind === 'approval' && ev.status === 'pending') {
+          delivered.push({ id, snippet: ev.snippet });
+          next.events[id] = VBNotifierState.completeAttempt(ev, { ok: true, via: 'latch' }, s.timestamp);
+        }
+      }
+      prev = next;
+    }
+    return delivered;
+  }
+
+  // Scenario 20: Hidden-tab approval -> visible opacity:0 fade-in blink (100ms) -> opacity:1 must keep
+  // the same ID and deliver once; permanent disappearance expires after APPROVAL_BLINK_GRACE_MS.
+  {
+    const h = createHarness({ pathname: '/app/chat-blink', hidden: true });
+    h.main.appendChild(h.el('model-response', { text: 'Working...' }));
+    const dialog = h.el('div', {
+      attrs: { role: 'dialog' },
+      style: { opacity: '0', transitionDuration: '0.15s' }
+    });
+    dialog.appendChild(h.el('div', { text: 'Latch\nLet Gemini use pwsh?\nChoose to let Gemini take action\n' }));
+    dialog.appendChild(h.el('button', { text: 'Always allow' }));
+    dialog.appendChild(h.el('button', { text: 'Deny' }));
+    h.main.appendChild(dialog);
+
+    const s1 = h.pingScan();
+    assert.equal(s1.phase, 'approval');
+    assert.equal(s1.approvals.length, 1);
+
+    // User focuses tab while enter animation is still at opacity:0
+    h.doc.hidden = false;
+    h.advanceBy(100);
+    const s2 = h.pingScan();
+    assert.equal(s2.phase, 'approval', '100ms opacity:0 blink must stay in approval phase during grace');
+    assert.equal(s2.approvals[0].id, s1.approvals[0].id, 'approval ID must survive brief opacity:0 blink');
+
+    // Animation finishes fading in 80ms later
+    dialog.styleObj.opacity = '1';
+    h.advanceBy(80);
+    const s3 = h.pingScan();
+    assert.equal(s3.phase, 'approval');
+    assert.equal(s3.approvals[0].id, s1.approvals[0].id, 'same ID after blink recovers');
+    assert.equal(collectApprovalDeliveries([s1, s2, s3]).length, 1, 'only one approval toast delivered across blink');
+
+    // Now user denies and dialog stays gone past the 450ms grace window
+    dialog.remove();
+    const s4 = h.pingScan();
+    assert.equal(s4.phase, 'approval', 'still held immediately after removal without streaming');
+    h.advanceBy(520);
+    const s5 = h.pingScan();
+    assert.notEqual(s5.phase, 'approval', 'approval must clear once blink grace expires');
+    assert.equal(s5.approvals.length, 0);
+    h.cleanup();
+  }
+
+  // Scenario 21: When approval vanishes and streaming resumes (Allow clicked), grace drops immediately
+  // so a subsequent identical tool prompt gets a fresh ID.
+  {
+    const h = createHarness({ pathname: '/app/chat-allow-stream', hidden: false });
+    const wrap = h.el('div', { attrs: { class: 'send-button-container' } });
+    h.main.appendChild(wrap);
+    h.advanceBy(1500);
+
+    const makeDialog = () => {
+      const d = h.el('div', { attrs: { role: 'dialog' } });
+      d.appendChild(h.el('div', { text: 'Latch\nLet Gemini use write file?\nChoose to let Gemini take action\n' }));
+      d.appendChild(h.el('button', { text: 'Always allow' }));
+      d.appendChild(h.el('button', { text: 'Deny' }));
+      return d;
+    };
+
+    const d1 = makeDialog();
+    h.main.appendChild(d1);
+    h.mutate([{ type: 'childList', target: h.main, addedNodes: [d1], removedNodes: [] }]);
+    const s1 = h.pingScan();
+    assert.equal(s1.phase, 'approval');
+
+    d1.remove();
+    const stopBtn = h.el('button', { attrs: { class: 'send-button stop', 'aria-label': 'Stop response' } });
+    wrap.appendChild(stopBtn);
+    h.mutate([
+      { type: 'childList', target: h.main, addedNodes: [], removedNodes: [d1] },
+      { type: 'childList', target: wrap, addedNodes: [stopBtn], removedNodes: [] }
+    ]);
+    const s2 = h.pingScan();
+    assert.equal(s2.phase, 'working', 'resuming streaming must clear vanished approval immediately');
+    assert.equal(s2.approvals.length, 0);
+
+    stopBtn.remove();
+    const d2 = makeDialog();
+    h.main.appendChild(d2);
+    h.mutate([
+      { type: 'childList', target: wrap, addedNodes: [], removedNodes: [stopBtn] },
+      { type: 'childList', target: h.main, addedNodes: [d2], removedNodes: [] }
+    ]);
+    h.advanceBy(50);
+    const s3 = h.pingScan();
+    assert.equal(s3.phase, 'approval');
+    assert.notEqual(s3.approvals[0].id, s1.approvals[0].id, 'new approval after streaming must get a fresh ID');
+    assert.equal(collectApprovalDeliveries([s1, s2, s3]).length, 2);
+    h.cleanup();
+  }
+
+  // Scenario 22: Expanding details on the same mounted approval card keeps its ID (updating snippet),
+  // while reusing the same container for a different tool header mints a new ID.
+  {
+    const h = createHarness({ pathname: '/app/chat-expand', hidden: false });
+    const dialog = h.el('div', { attrs: { role: 'dialog' } });
+    const copy = h.el('div', { text: 'Latch\nLet Gemini use write file?\nChoose to let Gemini take action\n' });
+    dialog.appendChild(copy);
+    dialog.appendChild(h.el('button', { text: 'Always allow' }));
+    dialog.appendChild(h.el('button', { text: 'Deny' }));
+    h.main.appendChild(dialog);
+
+    const s1 = h.pingScan();
+    assert.equal(s1.phase, 'approval');
+    assert.ok(s1.approvals[0].snippet.includes('Choose to let Gemini'));
+
+    // Expand details on the same open card (line 3 changes, header lines 1-2 unchanged)
+    copy.childNodes[0].textContent = 'Latch\nLet Gemini use write file?\nPath: _dump_folder/app.js\n';
+    h.advanceBy(1000);
+    const s2 = h.pingScan();
+    assert.equal(s2.approvals[0].id, s1.approvals[0].id, 'expanding details on same card must keep approval ID');
+    assert.ok(s2.approvals[0].snippet.includes('Path: _dump_folder/app.js'), 'snippet should update in place');
+
+    // Reuse same container for a different tool (line 2 changes)
+    copy.childNodes[0].textContent = 'Latch\nLet Gemini use pwsh?\nCommand: npm test\n';
+    h.advanceBy(100);
+    const s3 = h.pingScan();
+    assert.notEqual(s3.approvals[0].id, s1.approvals[0].id, 'different tool header on reused container must mint new ID');
+    assert.equal(collectApprovalDeliveries([s1, s2, s3]).length, 2);
+    h.cleanup();
+  }
 }
 
 testVersionParityAndSyntax();
 testNotifierStateRules();
 testContentScenarios();
-console.log('PASS: all notifier state, syntax, version parity, and 19 content.js regression scenarios passed.');
+console.log('PASS: all notifier state, syntax, version parity, and 22 content.js regression scenarios passed.');

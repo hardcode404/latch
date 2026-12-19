@@ -192,6 +192,7 @@
   let settleTimer = null;
   let confirmTimer = null;
   let navGraceTimer = null;
+  let approvalGraceTimer = null;
   let disposed = false;
 
   // Keep aligned with SETTLE_MS / QUIET_MS in notifier-state.js
@@ -200,6 +201,8 @@
   const NAV_GRACE_MS = 1000;
   const MIN_STREAMING_MS = 450;
   const NO_OUTPUT_GRACE_MS = 1500;
+  // Keeps an already-shown approval card alive across brief focus/fade-in opacity:0 blinks (typically 24-110ms)
+  const APPROVAL_BLINK_GRACE_MS = 450;
 
   // Working (streaming / task-mode / busy) state mirrored straight to the unthrottled background service worker
 
@@ -325,6 +328,7 @@
       return false;
     }
     resetTurnState(now, true);
+    if (approvalGraceTimer) { clearTimeout(approvalGraceTimer); approvalGraceTimer = null; }
     activePromptSignatures.clear();
     hasActivePrompt = false;
     return true;
@@ -563,10 +567,10 @@
     return false;
   }
 
-  function extractSnippet(container) {
-    if (!container) return '';
+  function extractSnippetLines(container) {
+    if (!container) return [];
     const raw = String(container.innerText || container.textContent || '');
-    const lines = raw
+    return raw
       .split(/\r?\n/)
       .map((line) => line.replace(ICON_LIGATURE_RE, ' ').replace(/\s+/g, ' ').trim())
       .filter((line) => {
@@ -574,12 +578,18 @@
         const norm = normalizeText(line);
         return !STRIP_LINE_RE.test(norm);
       });
+  }
 
-    const joined = lines.slice(0, 3).join(' · ');
+  function formatSnippetLines(lines, limit = 3) {
+    const joined = lines.slice(0, limit).join(' · ');
     if (joined.length > 150) {
       return joined.slice(0, 147).trimEnd() + '...';
     }
     return joined;
+  }
+
+  function extractSnippet(container) {
+    return formatSnippetLines(extractSnippetLines(container), 3);
   }
 
   function classifyButtonApproval(btn) {
@@ -872,31 +882,73 @@
     if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
     if (confirmTimer) { clearTimeout(confirmTimer); confirmTimer = null; }
     if (navGraceTimer) { clearTimeout(navGraceTimer); navGraceTimer = null; }
+    if (approvalGraceTimer) { clearTimeout(approvalGraceTimer); approvalGraceTimer = null; }
     const state = inspectPageState();
     const now = state.timestamp;
     lastScanAt = now;
+    const prevHadAssistant = hadAssistantNodes;
+    hadAssistantNodes = state.hasAssistantNodes;
+    const dropMissingImmediately =
+      state.streaming ||
+      state.isEmptyLanding ||
+      (prevHadAssistant && !state.hasAssistantNodes);
+
     const current = new Set(state.approvals.map(match => match.container || match.btn));
     const usedIds = new Set();
     const previousEntries = [...activePromptSignatures.entries()];
     const approvals = [];
     for (const match of state.approvals) {
       const key = match.container || match.btn;
-      const snippet = extractSnippet(match.container);
+      const lines = extractSnippetLines(match.container);
+      const snippet = formatSnippetLines(lines, 3);
+      const header = formatSnippetLines(lines, 2);
       const signature = match.matchedLabel + '::' + snippet;
+      const headerKey = match.matchedLabel + '::' + header;
       let entry = activePromptSignatures.get(key);
-      if (!entry || entry.signature !== signature) {
+      if (entry && (entry.signature === signature || entry.headerKey === headerKey)) {
+        // Keep the same approval ID when the same mounted card expands/updates details below its header
+        entry.signature = signature;
+        entry.headerKey = headerKey;
+        entry.snippet = snippet;
+        entry.label = match.matchedLabel;
+        entry.missingSince = 0;
+      } else {
         const replacement = previousEntries.find(([oldKey, old]) => !current.has(oldKey) && !usedIds.has(old.id) && old.signature === signature);
-        entry = replacement ? replacement[1] : { id: crypto.randomUUID(), signature, snippet, label: match.matchedLabel };
+        if (replacement) {
+          entry = replacement[1];
+          entry.headerKey = headerKey;
+          entry.snippet = snippet;
+          entry.label = match.matchedLabel;
+          entry.missingSince = 0;
+        } else {
+          entry = { id: crypto.randomUUID(), signature, headerKey, snippet, label: match.matchedLabel, missingSince: 0 };
+        }
         activePromptSignatures.set(key, entry);
       }
       usedIds.add(entry.id);
-      approvals.push(entry);
+      approvals.push({ id: entry.id, signature: entry.signature, snippet: entry.snippet, label: entry.label });
     }
-    for (const key of activePromptSignatures.keys()) if (!current.has(key)) activePromptSignatures.delete(key);
+    let minGraceRemaining = null;
+    for (const [key, entry] of [...activePromptSignatures.entries()]) {
+      if (current.has(key)) continue;
+      if (usedIds.has(entry.id) || dropMissingImmediately) {
+        activePromptSignatures.delete(key);
+        continue;
+      }
+      if (!entry.missingSince) entry.missingSince = now;
+      const elapsed = now - entry.missingSince;
+      if (elapsed >= APPROVAL_BLINK_GRACE_MS) {
+        activePromptSignatures.delete(key);
+        continue;
+      }
+      const remaining = APPROVAL_BLINK_GRACE_MS - elapsed;
+      if (minGraceRemaining === null || remaining < minGraceRemaining) {
+        minGraceRemaining = remaining;
+      }
+      usedIds.add(entry.id);
+      approvals.push({ id: entry.id, signature: entry.signature, snippet: entry.snippet, label: entry.label });
+    }
     hasActivePrompt = approvals.length > 0;
-
-    const prevHadAssistant = hadAssistantNodes;
-    hadAssistantNodes = state.hasAssistantNodes;
 
     // Reset stale turns when clearing to an empty landing page or unmounting chat messages on the same pathname
     if (phase === 'settling' && state.isEmptyLanding) {
@@ -993,6 +1045,9 @@
         const waitMs = Math.max(0, NO_OUTPUT_GRACE_MS - (now - stoppedAt));
         settleTimer = setTimeout(() => { settleTimer = null; scanDom(); }, waitMs + 80);
       }
+    }
+    if (minGraceRemaining !== null) {
+      approvalGraceTimer = setTimeout(() => { approvalGraceTimer = null; scanDom(); }, minGraceRemaining + 30);
     }
     return lastSnapshot;
   }
@@ -1227,6 +1282,7 @@
     if (settleTimer) clearTimeout(settleTimer);
     if (confirmTimer) clearTimeout(confirmTimer);
     if (navGraceTimer) clearTimeout(navGraceTimer);
+    if (approvalGraceTimer) clearTimeout(approvalGraceTimer);
     releaseAntiFreezeWebLock();
     document.removeEventListener('animationend', scheduleScan, true);
     document.removeEventListener('transitionend', scheduleScan, true);

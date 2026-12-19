@@ -1114,6 +1114,11 @@
             </div>
           </div>
 
+          <div style="border-top:1px solid var(--border); padding-top:12px;">
+            <span class="field-label">Headless Browser</span>
+            <button id="mBtnCloseBrowser" class="btn btn-secondary btn-block btn-sm" type="button" ${inst.serverStatus === 'online' ? '' : 'disabled'}>Close Headless Browser</button>
+          </div>
+
           ${isTs ? `
             <div style="border-top:1px solid var(--border); padding-top:12px;">
               <span class="field-label">Tailscale Hostname</span>
@@ -1162,6 +1167,10 @@
           }
         );
       };
+      $('mBtnCloseBrowser').onclick = () => runActionButton($('mBtnCloseBrowser'), async () => {
+        const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/browser/close`, { method: 'POST', body: '{}' });
+        showToast(res && res.ok ? 'Close browser request sent' : 'Instance is not online');
+      });
       if ($('mBtnRotateTs')) {
         $('mBtnRotateTs').onclick = () => {
           openConfirm(

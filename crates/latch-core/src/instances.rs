@@ -3875,6 +3875,14 @@ impl InstanceManager {
         json!({ "deleted": deleted })
     }
 
+    pub fn close_browser(&self, id: &str) -> bool {
+        let st = self.inner.state.lock().unwrap();
+        let Some(inst) = st.instances.get(id) else {
+            return false;
+        };
+        inst.send_control(json!({ "type": "close-browser" }))
+    }
+
     pub fn stop_command(&self, id: &str, cmd_id: &str) -> bool {
         let (sent, ser) = {
             let mut st = self.inner.state.lock().unwrap();

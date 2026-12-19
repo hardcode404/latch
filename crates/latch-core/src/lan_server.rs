@@ -460,6 +460,10 @@ fn build_lan_router(handle: LanControlHandle) -> Router {
         .route("/api/instances/{id}/rename", post(api_inst_rename))
         .route("/api/instances/{id}/logs/clear", post(api_inst_clear_logs))
         .route(
+            "/api/instances/{id}/browser/close",
+            post(api_inst_close_browser),
+        )
+        .route(
             "/api/instances/{id}/approvals/{approval_id}",
             post(api_inst_answer_approval),
         )
@@ -1010,6 +1014,18 @@ async fn api_inst_clear_logs(
     json_resp(StatusCode::OK, json!({ "ok": true, "instance": inst }))
 }
 
+async fn api_inst_close_browser(
+    State(h): State<LanControlHandle>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_instance_post(&h, &headers, &id) {
+        return resp;
+    }
+    let ok = h.inner.instances.close_browser(&id);
+    json_resp(StatusCode::OK, json!({ "ok": ok }))
+}
+
 async fn api_inst_answer_approval(
     State(h): State<LanControlHandle>,
     AxumPath((id, approval_id)): AxumPath<(String, String)>,
@@ -1345,6 +1361,7 @@ mod tests {
         assert_eq!(st, 200);
         assert!(head.to_ascii_lowercase().contains("content-security-policy:"));
         assert!(html.to_ascii_lowercase().contains("<!doctype html"));
+        assert!(html.contains("mBtnCloseBrowser"));
 
         // 2. Unauthenticated /api/state returns 401
         let (st, _, _) = raw_http(port, "GET", "/api/state", &[], "").await;
@@ -1402,6 +1419,35 @@ mod tests {
         )
         .await;
         assert_eq!(st, 400);
+
+        // 6b. Close-browser route is auth-, CSRF-, and instance-guarded
+        let (st, _, _) = raw_http(
+            port,
+            "POST",
+            "/api/instances/missing/browser/close",
+            &[("Content-Type", "application/json")],
+            "{}",
+        )
+        .await;
+        assert_eq!(st, 401);
+        let (st, _, _) = raw_http(
+            port,
+            "POST",
+            "/api/instances/missing/browser/close",
+            &[("Cookie", &cookie_pair), ("Content-Type", "text/plain")],
+            "{}",
+        )
+        .await;
+        assert_eq!(st, 415);
+        let (st, _, _) = raw_http(
+            port,
+            "POST",
+            "/api/instances/missing/browser/close",
+            &[("Cookie", &cookie_pair), ("Content-Type", "application/json")],
+            "{}",
+        )
+        .await;
+        assert_eq!(st, 404);
 
         // 7. Revoking sessions immediately invalidates the cookie
         assert_eq!(lan.revoke_all_sessions(), 1);

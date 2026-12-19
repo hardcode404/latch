@@ -19,6 +19,43 @@ use crate::sandbox::unix_ms;
 use crate::tools::ToolOutput;
 
 const MAX_CONSOLE_LOGS: usize = 100;
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 180;
+static PROFILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn parse_idle_timeout_secs(raw: Option<&str>) -> Duration {
+    match raw.and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(secs) => Duration::from_secs(secs),
+        None => Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+    }
+}
+
+fn build_browser_args(
+    w: u32,
+    h: u32,
+    user_data_dir: &Path,
+    is_edge: bool,
+    disable_gpu: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "--headless=new".to_string(),
+        "--remote-debugging-port=0".to_string(),
+    ];
+    if disable_gpu {
+        args.push("--disable-gpu".to_string());
+    }
+    args.extend([
+        "--disable-crash-reporter".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        format!("--window-size={w},{h}"),
+        format!("--user-data-dir={}", user_data_dir.display()),
+    ]);
+    if is_edge {
+        args.push("--edge-skip-compat-layer-relaunch".to_string());
+    }
+    args.push("about:blank".to_string());
+    args
+}
 
 pub fn get_resolution_viewport(preset: &str) -> (u32, u32) {
     match preset {
@@ -475,8 +512,54 @@ struct BrowserControllerInner {
     allow_external_urls: bool,
     allow_external_flag: Arc<AtomicBool>,
     resolution: String,
+    disable_gpu: bool,
+    idle_timeout: Duration,
+    activity_gen: u64,
+    idle_task: Option<tokio::task::JoinHandle<()>>,
     console_logs: Arc<StdMutex<Vec<Value>>>,
     session: Option<CdpSession>,
+}
+
+impl Drop for BrowserControllerInner {
+    fn drop(&mut self) {
+        if let Some(task) = self.idle_task.take() {
+            task.abort();
+        }
+    }
+}
+
+fn cancel_idle_close(inner: &mut BrowserControllerInner) {
+    inner.activity_gen = inner.activity_gen.wrapping_add(1);
+    if let Some(task) = inner.idle_task.take() {
+        task.abort();
+    }
+}
+
+fn schedule_idle_close(
+    handle: &Arc<AsyncMutex<BrowserControllerInner>>,
+    inner: &mut BrowserControllerInner,
+) {
+    cancel_idle_close(inner);
+    if inner.session.is_none() || inner.idle_timeout.is_zero() {
+        return;
+    }
+    let expected_gen = inner.activity_gen;
+    let timeout = inner.idle_timeout;
+    let weak = Arc::downgrade(handle);
+    inner.idle_task = Some(tokio::spawn(async move {
+        tokio::time::sleep(timeout).await;
+        let Some(arc) = weak.upgrade() else {
+            return;
+        };
+        let mut inner = arc.lock().await;
+        if inner.activity_gen != expected_gen {
+            return;
+        }
+        inner.idle_task = None;
+        if let Some(sess) = inner.session.take() {
+            sess.close_gracefully().await;
+        }
+    }));
 }
 
 #[derive(Clone)]
@@ -497,10 +580,31 @@ impl BrowserControllerHandle {
             "480p" | "720p" | "1080p" => res,
             _ => "720p".to_string(),
         };
-        Self::new(enabled, allow_external_urls, resolution)
+        let disable_gpu = std::env::var("LATCH_BROWSER_DISABLE_GPU")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let idle_timeout =
+            parse_idle_timeout_secs(std::env::var("LATCH_BROWSER_IDLE_TIMEOUT_SECS").ok().as_deref());
+        Self::with_config(enabled, allow_external_urls, resolution, disable_gpu, idle_timeout)
     }
 
     pub fn new(enabled: bool, allow_external_urls: bool, resolution: String) -> Self {
+        Self::with_config(
+            enabled,
+            allow_external_urls,
+            resolution,
+            false,
+            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+        )
+    }
+
+    fn with_config(
+        enabled: bool,
+        allow_external_urls: bool,
+        resolution: String,
+        disable_gpu: bool,
+        idle_timeout: Duration,
+    ) -> Self {
         let res = match resolution.as_str() {
             "480p" | "720p" | "1080p" => resolution,
             _ => "720p".to_string(),
@@ -511,6 +615,10 @@ impl BrowserControllerHandle {
                 allow_external_urls,
                 allow_external_flag: Arc::new(AtomicBool::new(allow_external_urls)),
                 resolution: res,
+                disable_gpu,
+                idle_timeout,
+                activity_gen: 0,
+                idle_task: None,
                 console_logs: Arc::new(StdMutex::new(Vec::new())),
                 session: None,
             })),
@@ -560,6 +668,7 @@ impl BrowserControllerHandle {
             }
         }
         if !inner.enabled {
+            cancel_idle_close(&mut inner);
             if let Some(sess) = inner.session.take() {
                 sess.close_gracefully().await;
             }
@@ -586,16 +695,17 @@ impl BrowserControllerHandle {
         Ok(parsed.to_string())
     }
 
-    async fn ensure_session(inner: &mut BrowserControllerInner) -> Result<&mut CdpSession, String> {
+    async fn ensure_session(inner: &mut BrowserControllerInner) -> Result<(), String> {
         if !inner.enabled {
             return Err("Headless browser tool is disabled in Latch Settings.".to_string());
         }
         if let Some(ref mut sess) = inner.session {
             if sess.is_alive() {
-                return Ok(inner.session.as_mut().unwrap());
+                return Ok(());
             }
         }
         if let Some(old) = inner.session.take() {
+            cancel_idle_close(inner);
             old.close_gracefully().await;
         }
 
@@ -603,10 +713,12 @@ impl BrowserControllerHandle {
             "Could not find Microsoft Edge, Google Chrome, or Brave installed on this machine."
                 .to_string()
         })?;
+        let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let user_data_dir = std::env::temp_dir().join(format!(
-            "latch-cdp-profile-{}-{}",
+            "latch-cdp-profile-{}-{}-{}",
             std::process::id(),
-            unix_ms()
+            unix_ms(),
+            seq
         ));
         let _ = fs::create_dir_all(&user_data_dir);
         let (w, h) = get_resolution_viewport(&inner.resolution);
@@ -618,20 +730,7 @@ impl BrowserControllerHandle {
             .unwrap_or(false);
 
         let mut cmd = Command::new(&browser_exe);
-        cmd.args([
-            "--headless=new",
-            "--remote-debugging-port=0",
-            "--disable-gpu",
-            "--disable-crash-reporter",
-            "--no-first-run",
-            "--no-default-browser-check",
-            &format!("--window-size={w},{h}"),
-            &format!("--user-data-dir={}", user_data_dir.display()),
-        ]);
-        if is_edge {
-            cmd.arg("--edge-skip-compat-layer-relaunch");
-        }
-        cmd.arg("about:blank")
+        cmd.args(build_browser_args(w, h, &user_data_dir, is_edge, inner.disable_gpu))
             .env_clear()
             .envs(crate::jobs::clean_child_env())
             .stdin(Stdio::null())
@@ -677,7 +776,11 @@ impl BrowserControllerHandle {
 
         let cdp_port = match tokio::time::timeout(Duration::from_secs(12), port_rx).await {
             Ok(Ok(p)) => p,
-            _ => {
+            Ok(Err(_)) => {
+                cleanup_cdp_browser(&mut child, &user_data_dir);
+                return Err("Headless browser exited before reporting CDP port.".to_string());
+            }
+            Err(_) => {
                 cleanup_cdp_browser(&mut child, &user_data_dir);
                 return Err("Timed out waiting for headless browser CDP port.".to_string());
             }
@@ -766,7 +869,7 @@ impl BrowserControllerHandle {
             .await;
 
         inner.session = Some(sess);
-        Ok(inner.session.as_mut().unwrap())
+        Ok(())
     }
 
     async fn goto_internal(
@@ -833,8 +936,12 @@ impl BrowserControllerHandle {
     pub async fn navigate(&self, url: &str, wait_until: &str) -> Result<String, String> {
         let mut inner = self.inner.lock().await;
         let safe_url = Self::validate_url_with(url, inner.allow_external_urls)?;
-        let sess = Self::ensure_session(&mut inner).await?;
-        let (final_url, title) = Self::goto_internal(sess, &safe_url, wait_until).await?;
+        Self::ensure_session(&mut inner).await?;
+        schedule_idle_close(&self.inner, &mut inner);
+        let sess = inner.session.as_mut().unwrap();
+        let res = Self::goto_internal(sess, &safe_url, wait_until).await;
+        schedule_idle_close(&self.inner, &mut inner);
+        let (final_url, title) = res?;
         Ok(format!(
             "Navigated to {final_url} (status: 200, title: \"{title}\")"
         ))
@@ -859,18 +966,21 @@ impl BrowserControllerHandle {
             Some(u) => Some(Self::validate_url_with(u, allow_ext)?),
             None => None,
         };
-        let sess = Self::ensure_session(&mut inner).await?;
-        let _ = sess
-            .send_cmd(
-                "Emulation.setDeviceMetricsOverride",
-                json!({ "width": w, "height": h, "deviceScaleFactor": 1, "mobile": false }),
-                5000,
-            )
-            .await;
+        Self::ensure_session(&mut inner).await?;
+        schedule_idle_close(&self.inner, &mut inner);
+        let res: Result<ToolOutput, String> = async {
+            let sess = inner.session.as_mut().unwrap();
+            let _ = sess
+                .send_cmd(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({ "width": w, "height": h, "deviceScaleFactor": 1, "mobile": false }),
+                    5000,
+                )
+                .await;
 
-        if let Some(ref su) = safe_url {
-            let _ = Self::goto_internal(sess, su, "load").await?;
-        }
+            if let Some(ref su) = safe_url {
+                let _ = Self::goto_internal(sess, su, "load").await?;
+            }
 
         let mut shot_params = json!({ "format": "png" });
         if let Some(sel) = selector.filter(|s| !s.trim().is_empty()) {
@@ -989,6 +1099,10 @@ impl BrowserControllerHandle {
                 )
             }),
         ]))
+        }
+        .await;
+        schedule_idle_close(&self.inner, &mut inner);
+        res
     }
 
     pub async fn interact(
@@ -1005,9 +1119,18 @@ impl BrowserControllerHandle {
             let start = logs.len().saturating_sub(40);
             return Ok(serde_json::to_string_pretty(&logs[start..]).unwrap_or_else(|_| "[]".to_string()));
         }
-        let sess = Self::ensure_session(&mut inner).await?;
-
-        match action {
+        if action == "close" {
+            return if Self::close_session_locked(&mut inner).await {
+                Ok("Closed headless browser session.".to_string())
+            } else {
+                Ok("No active headless browser session.".to_string())
+            };
+        }
+        Self::ensure_session(&mut inner).await?;
+        schedule_idle_close(&self.inner, &mut inner);
+        let res: Result<String, String> = async {
+            let sess = inner.session.as_mut().unwrap();
+            match action {
             "click" | "hover" => {
                 let sel = selector
                     .filter(|s| !s.trim().is_empty())
@@ -1149,16 +1272,28 @@ impl BrowserControllerHandle {
                 Ok(serde_json::to_string_pretty(&val).unwrap_or_else(|_| "null".to_string()))
             }
             _ => Err(format!(
-                "Unsupported browser action \"{action}\". Use: click, fill, press, hover, wait_for_selector, eval, console_logs."
+                "Unsupported browser action \"{action}\". Use: click, fill, press, hover, wait_for_selector, eval, console_logs, close."
             )),
+            }
+        }
+        .await;
+        schedule_idle_close(&self.inner, &mut inner);
+        res
+    }
+
+    async fn close_session_locked(inner: &mut BrowserControllerInner) -> bool {
+        cancel_idle_close(inner);
+        if let Some(sess) = inner.session.take() {
+            sess.close_gracefully().await;
+            true
+        } else {
+            false
         }
     }
 
     pub async fn close(&self) {
         let mut inner = self.inner.lock().await;
-        if let Some(sess) = inner.session.take() {
-            sess.close_gracefully().await;
-        }
+        Self::close_session_locked(&mut inner).await;
     }
 
     #[cfg(test)]
@@ -1209,6 +1344,35 @@ mod tests {
         assert!(!is_loopback_browser_url("https://example.com/"));
         assert!(!is_loopback_browser_url(&format!("http://{meta_ip}/latest/meta-data")));
         assert!(!is_loopback_browser_url("file:///C:/Windows/win.ini"));
+    }
+
+    #[test]
+    fn browser_launch_args_and_idle_timeout_parsing() {
+        let profile = Path::new("/tmp/latch-cdp-test");
+        let default_args = build_browser_args(1280, 720, profile, true, false);
+        assert!(default_args.iter().any(|a| a == "--headless=new"));
+        assert!(!default_args.iter().any(|a| a == "--disable-gpu"));
+        assert!(default_args
+            .iter()
+            .any(|a| a == "--edge-skip-compat-layer-relaunch"));
+        assert_eq!(default_args.last().map(String::as_str), Some("about:blank"));
+
+        let sw_chrome_args = build_browser_args(854, 480, profile, false, true);
+        assert!(sw_chrome_args.iter().any(|a| a == "--disable-gpu"));
+        assert!(!sw_chrome_args
+            .iter()
+            .any(|a| a == "--edge-skip-compat-layer-relaunch"));
+
+        assert_eq!(
+            parse_idle_timeout_secs(None),
+            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
+        );
+        assert_eq!(parse_idle_timeout_secs(Some("0")), Duration::ZERO);
+        assert_eq!(parse_idle_timeout_secs(Some(" 45 ")), Duration::from_secs(45));
+        assert_eq!(
+            parse_idle_timeout_secs(Some("not-a-number")),
+            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
+        );
     }
 
     #[tokio::test]
@@ -1281,10 +1445,96 @@ mod tests {
             .expect("CDP session should have an active profile directory");
         assert!(profile_dir.is_dir(), "CDP profile dir should exist while open");
 
-        ctrl.close().await;
+        let close_msg = ctrl
+            .interact("close", None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(close_msg, "Closed headless browser session.");
+        assert!(
+            ctrl.active_profile_dir().await.is_none(),
+            "interact(close) should clear the active CDP session"
+        );
         assert!(
             !profile_dir.exists(),
-            "CDP close() should terminate browser tree and remove temp profile {}",
+            "interact(close) should terminate browser tree and remove temp profile {}",
+            profile_dir.display()
+        );
+        let second_close = ctrl
+            .interact("close", None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(second_close, "No active headless browser session.");
+        ctrl.close().await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn interact_close_without_session_is_noop() {
+        let ctrl = BrowserControllerHandle::new(true, false, "480p".to_string());
+        let msg = ctrl
+            .interact("close", None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(msg, "No active headless browser session.");
+        assert!(ctrl.active_profile_dir().await.is_none());
+
+        let disabled = BrowserControllerHandle::new(false, false, "480p".to_string());
+        let disabled_msg = disabled
+            .interact("close", None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(disabled_msg, "No active headless browser session.");
+    }
+
+    #[tokio::test]
+    async fn cdp_idle_auto_close_when_browser_present() {
+        if find_system_browser().is_none() {
+            return;
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route("/", get(|| async { Html("<h1>Idle Test</h1>") }));
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ctrl = BrowserControllerHandle::with_config(
+            true,
+            false,
+            "480p".to_string(),
+            false,
+            Duration::from_millis(600),
+        );
+        ctrl.navigate(&format!("http://127.0.0.1:{port}/"), "load")
+            .await
+            .unwrap();
+        let profile_dir = ctrl
+            .active_profile_dir()
+            .await
+            .expect("CDP session should be active after navigate");
+
+        // Activity before expiry must reset the idle timer.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        ctrl.interact("eval", None, None, None, Some("1 + 1"))
+            .await
+            .unwrap();
+        assert_eq!(ctrl.active_profile_dir().await.as_deref(), Some(profile_dir.as_path()));
+
+        // Once idle past the timeout, the session and temp profile are automatically cleaned up.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline {
+            if ctrl.active_profile_dir().await.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            ctrl.active_profile_dir().await.is_none(),
+            "CDP session should auto-close after idle timeout"
+        );
+        assert!(
+            !profile_dir.exists(),
+            "Idle auto-close should remove temp profile {}",
             profile_dir.display()
         );
         srv.abort();

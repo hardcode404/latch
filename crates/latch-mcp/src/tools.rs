@@ -576,11 +576,11 @@ pub fn build_tool_definitions(relaxed_tool_hints: bool) -> Vec<Value> {
         }),
         json!({
             "name": "browser_interact",
-            "description": "Interacts with the headless browser page (click, fill, press, hover, wait_for_selector, eval, console_logs).",
+            "description": "Interacts with the headless browser page (click, fill, press, hover, wait_for_selector, eval, console_logs, close).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["click", "fill", "press", "hover", "wait_for_selector", "eval", "console_logs"] },
+                    "action": { "type": "string", "enum": ["click", "fill", "press", "hover", "wait_for_selector", "eval", "console_logs", "close"] },
                     "selector": { "type": "string" },
                     "text": { "type": "string" },
                     "key": { "type": "string" },
@@ -5036,6 +5036,12 @@ pub fn handle_control_message(state: &SharedState, msg: &Value) {
                 browser
                     .update_settings(enabled, allow_ext, resolution.as_deref())
                     .await;
+            });
+        }
+        "close-browser" => {
+            let browser = st.browser.clone();
+            tokio::spawn(async move {
+                browser.close().await;
             });
         }
         "update-external-mcps" => {
