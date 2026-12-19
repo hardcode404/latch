@@ -68,15 +68,76 @@
 
   const VALID_ARIA_BUSY_TOKEN_RE = /\b(stream(ing)?|generat(e|ing)|think(ing)?|spinner|progress|loading|pending|tool[-_]?call|model[-_]?response|assistant)\b/i;
 
-  const ASSISTANT_RESPONSE_SELECTOR = [
+  const ASSISTANT_RESPONSE_STRICT_SELECTOR = [
     'model-response',
     'message-content',
     '[data-message-author-role="assistant"]',
-    '[data-testid*="conversation-turn"]',
     '.font-claude-message',
     '.font-claude-response',
     '[data-is-streaming]'
   ].join(', ');
+
+  const ASSISTANT_RESPONSE_SELECTOR = [
+    ASSISTANT_RESPONSE_STRICT_SELECTOR,
+    '[data-testid*="conversation-turn"]'
+  ].join(', ');
+
+  const USER_TURN_SELECTOR = [
+    'user-query',
+    '[data-message-author-role="user"]',
+    '[data-testid="user-message"]',
+    '[data-testid="user-turn"]'
+  ].join(', ');
+
+  const NON_CONTENT_CHROME_SELECTOR = [
+    'textarea',
+    'input',
+    '[contenteditable="true"]',
+    'nav',
+    'aside',
+    '[role="navigation"]',
+    'mat-sidenav',
+    '.sidenav',
+    '.cdk-overlay-container',
+    '.cdk-overlay-pane',
+    '[role="menu"]',
+    '[role="menubar"]',
+    '[role="listbox"]',
+    '[role="dialog"]',
+    '[role="alertdialog"]',
+    '[role="tooltip"]',
+    'header',
+    'button',
+    '[role="button"]',
+    'time',
+    '[class*="timestamp"]',
+    '[class*="toolbar"]',
+    '[class*="feedback"]',
+    '[class*="tooltip"]',
+    IGNORED_BUSY_SELECTOR,
+    SPINNER_BUSY_SELECTOR
+  ].join(', ');
+
+  const MEDIA_OR_MIC_ANCESTOR_SELECTOR = [
+    'audio',
+    'video',
+    '[class*="audio"]',
+    '[class*="player"]',
+    '[class*="tts"]',
+    '[class*="dictat"]',
+    '[class*="record"]',
+    '[class*="mic"]',
+    '[class*="voice"]',
+    '[class*="speech"]',
+    '[class*="waveform"]',
+    '[class*="live-mode"]',
+    '.mic-button',
+    '.live-button',
+    '.speech-dictation-mic-button'
+  ].join(', ');
+
+  const NON_CHAT_SEGMENT_RE = /^(settings|gems?|mystuff|saved-info|scheduled|apps|extensions|updates|faq|usage|subscriptions?|download|help|about|discover|library|projects?|explore|codex|gpts|recents|artifacts|upgrade|share|edit|view|new|create)$/i;
+  const MIC_OR_MEDIA_RE = /\b(dictat(e|ion|ing)?|record(ing)?|voice|mic(rophone)?|listen(ing)?|audio|speech|live\s*mode|tts|read\s*aloud|speaker|player|waveform)\b/i;
 
   const CHAT_WORK_SCOPE_SELECTOR = [
     'main',
@@ -121,20 +182,31 @@
   let microtaskScheduled = false;
   let scanTimer = null;
   let settleTimer = null;
+  let confirmTimer = null;
+  let navGraceTimer = null;
   let disposed = false;
 
   // Keep aligned with SETTLE_MS / QUIET_MS in notifier-state.js
   const SETTLE_MS = 3200;
   const QUIET_MS = 2400;
+  const NAV_GRACE_MS = 1000;
+  const MIN_STREAMING_MS = 450;
+  const NO_OUTPUT_GRACE_MS = 1500;
 
   // Working (streaming / task-mode / busy) state mirrored straight to the unthrottled background service worker
 
   let lastSeenRouteKey = `${location.pathname || ''}`;
   const watcherId = crypto.randomUUID();
   const watcherStartedAt = Date.now();
+  let lastRouteChangeAt = watcherStartedAt;
   let sequence = 0;
   let turnId = null;
   let sawStreaming = false;
+  let streamingFirstSeenAt = 0;
+  let streamingHits = 0;
+  let turnHasOutput = false;
+  let turnLastMutationAt = 0;
+  let hadAssistantNodes = false;
   let phase = 'idle';
   let stoppedAt = 0;
   let lastSnapshot = null;
@@ -151,13 +223,41 @@
   function isNewChatLandingPath(pathname, platform) {
     const clean = String(pathname || '/').replace(/\/+$/, '') || '/';
     if (platform === 'Gemini') {
-      return clean === '/' || clean === '/app' || /^\/u\/\d+\/app$/i.test(clean);
+      if (clean === '/' || clean === '/app' || /^\/u\/\d+\/app$/i.test(clean)) return true;
+      const gemMatch = clean.match(/^\/(?:u\/\d+\/)?gem\/([^/]+)$/i);
+      return Boolean(gemMatch && !NON_CHAT_SEGMENT_RE.test(gemMatch[1]));
     }
     if (platform === 'Claude') {
       return clean === '/' || clean === '/new';
     }
     if (platform === 'ChatGPT') {
-      return clean === '/';
+      if (clean === '/') return true;
+      const gptMatch = clean.match(/^\/g\/([^/]+)$/i);
+      return Boolean(gptMatch && !NON_CHAT_SEGMENT_RE.test(gptMatch[1]));
+    }
+    return false;
+  }
+
+  function isChatConversationPath(pathname, platform) {
+    const clean = String(pathname || '/').replace(/\/+$/, '') || '/';
+    if (platform === 'Gemini') {
+      const appMatch = clean.match(/^\/(?:u\/\d+\/)?app\/([^/]+)$/i);
+      if (appMatch) return !NON_CHAT_SEGMENT_RE.test(appMatch[1]);
+      const gemChatMatch = clean.match(/^\/(?:u\/\d+\/)?gem\/([^/]+)\/([^/]+)$/i);
+      if (gemChatMatch) {
+        return !NON_CHAT_SEGMENT_RE.test(gemChatMatch[1]) && !NON_CHAT_SEGMENT_RE.test(gemChatMatch[2]);
+      }
+      return false;
+    }
+    if (platform === 'Claude') {
+      const chatMatch = clean.match(/^\/chat\/([^/]+)$/i);
+      return Boolean(chatMatch && !NON_CHAT_SEGMENT_RE.test(chatMatch[1]));
+    }
+    if (platform === 'ChatGPT') {
+      const chatMatch = clean.match(/^\/(?:c|g\/([^/]+)\/c)\/([^/]+)$/i);
+      if (!chatMatch) return false;
+      if (chatMatch[1] && NON_CHAT_SEGMENT_RE.test(chatMatch[1])) return false;
+      return !NON_CHAT_SEGMENT_RE.test(chatMatch[2]);
     }
     return false;
   }
@@ -165,9 +265,38 @@
   function hasAnyAssistantResponseNode() {
     if (!document.body) return false;
     try {
-      return Boolean(document.body.querySelector(ASSISTANT_RESPONSE_SELECTOR));
+      const nodes = document.body.querySelectorAll(ASSISTANT_RESPONSE_SELECTOR);
+      for (const el of nodes) {
+        if (el.matches && el.matches(USER_TURN_SELECTOR)) continue;
+        if (el.closest && el.closest(USER_TURN_SELECTOR)) continue;
+        if (el.matches && el.matches('[data-testid*="conversation-turn"]') &&
+            !(el.querySelector && el.querySelector(ASSISTANT_RESPONSE_STRICT_SELECTOR))) {
+          continue;
+        }
+        return true;
+      }
+      return false;
     } catch (_err) {
       return true;
+    }
+  }
+
+  function resetTurnState(now, markNav = false) {
+    if (confirmTimer) { clearTimeout(confirmTimer); confirmTimer = null; }
+    if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
+    turnId = null;
+    sawStreaming = false;
+    streamingFirstSeenAt = 0;
+    streamingHits = 0;
+    turnHasOutput = false;
+    turnLastMutationAt = 0;
+    phase = 'idle';
+    stoppedAt = 0;
+    if (markNav) {
+      if (navGraceTimer) { clearTimeout(navGraceTimer); navGraceTimer = null; }
+      lastRouteChangeAt = now;
+      lastContentMutationAt = 0;
+      structureDirty = true;
     }
   }
 
@@ -179,18 +308,16 @@
     lastSeenRouteKey = currentKey;
 
     // Creating a new conversation from the landing screen (e.g. /app -> /app/<id>) while actively
-    // streaming the first reply should NOT reset the in-progress turn.
+    // working/approving the first reply should NOT reset the in-progress turn. Navigating to menus,
+    // existing chats while settling, or other routes always resets.
     const movedFromLandingToChat =
-      isNewChatLandingPath(prevKey, platform) && !isNewChatLandingPath(currentKey, platform);
-    if (movedFromLandingToChat && turnId) return false;
-    turnId = null;
-    sawStreaming = false;
-    phase = 'idle';
-    stoppedAt = 0;
+      isNewChatLandingPath(prevKey, platform) && isChatConversationPath(currentKey, platform);
+    if (movedFromLandingToChat && turnId && (phase === 'working' || phase === 'approval')) {
+      return false;
+    }
+    resetTurnState(now, true);
     activePromptSignatures.clear();
     hasActivePrompt = false;
-    lastContentMutationAt = 0;
-    structureDirty = true;
     return true;
   }
 
@@ -301,11 +428,9 @@
         return true;
       }
       // In inactive/minimized tabs Chromium pauses enter animations at opacity:0 until focused,
-      // so only reject opacity:0 when the document is actually visible.
+      // so only reject opacity:0 when the document is actually visible (including faded-out transitions).
       if (!document.hidden && parseFloat(st.opacity) === 0) {
-        const hasAnim = st.animationName && st.animationName !== 'none';
-        const hasTrans = st.transitionDuration && st.transitionDuration !== '0s';
-        if (!hasAnim && !hasTrans) return true;
+        return true;
       }
       cur = cur.parentElement;
     }
@@ -493,19 +618,48 @@
     return Array.from(byContainer.values());
   }
 
+  function isIconVisible(icon) {
+    if (!icon || !icon.isConnected) return false;
+    if (typeof icon.closest === 'function' && icon.closest('[hidden], [inert]')) return false;
+    const style = window.getComputedStyle(icon);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+      return false;
+    }
+    if (document.hidden) {
+      return !(style.display !== 'contents' && (style.width === '0px' || style.height === '0px'));
+    }
+    if (parseFloat(style.opacity) === 0) return false;
+    return hasVisibleGeometry(icon, style);
+  }
+
+  function hasVisibleStopIcon(btn) {
+    if (!btn || !btn.querySelectorAll) return false;
+    const icons = btn.querySelectorAll('.stop-icon, [fonticon="stop"], [data-mat-icon-name="stop"]');
+    for (const icon of icons) {
+      if (isIconVisible(icon)) return true;
+    }
+    return false;
+  }
+
+  function isMicOrMediaControl(btn, aria, title, cls, testId) {
+    if (btn && btn.closest && btn.closest(MEDIA_OR_MIC_ANCESTOR_SELECTOR)) return true;
+    return MIC_OR_MEDIA_RE.test(`${aria} ${title} ${cls} ${testId}`);
+  }
+
   function detectStreamingButton(buttons, platform) {
     for (const btn of buttons) {
       if (!isElementVisible(btn)) continue;
 
       const testId = normalizeText(btn.getAttribute && btn.getAttribute('data-testid'));
-      if (testId === 'stop-button' || testId === 'stop-streaming-button' || testId === 'pause-task-button' || testId === 'stop-task-button') {
-        return true;
-      }
-
       const aria = normalizeText(btn.getAttribute && btn.getAttribute('aria-label'));
       const title = normalizeText(btn.getAttribute && btn.getAttribute('title'));
       const text = extractVisibleTextWithoutIcons(btn);
       const cls = typeof btn.className === 'string' ? btn.className.toLowerCase() : '';
+      const clsTokens = cls.split(/\s+/).filter(Boolean);
+
+      if (testId === 'stop-button' || testId === 'stop-streaming-button' || testId === 'pause-task-button' || testId === 'stop-task-button') {
+        if (!isMicOrMediaControl(btn, aria, title, cls, testId)) return true;
+      }
 
       for (const lbl of [aria, title, text]) {
         if (lbl && STOP_PHRASE_RE.test(lbl)) {
@@ -513,24 +667,26 @@
         }
       }
 
+      if (isMicOrMediaControl(btn, aria, title, cls, testId)) continue;
+
       // Gemini send-button transforms into a stop button (class="send-button stop" / .stop-icon / fonticon="stop")
       if (platform === 'Gemini') {
-        const isSendBtn = cls.includes('send-button') || Boolean(btn.closest && btn.closest('.send-button-container, .input-area-container'));
+        const isSendBtn = clsTokens.includes('send-button') || Boolean(btn.closest && btn.closest('.send-button-container'));
         if (isSendBtn) {
           if (
-            cls.includes('stop') ||
+            clsTokens.includes('stop') ||
+            clsTokens.includes('stop-button') ||
             aria === 'stop' ||
             title === 'stop' ||
-            Boolean(btn.querySelector && btn.querySelector('.stop-icon, [fonticon="stop"], [data-mat-icon-name="stop"]'))
+            hasVisibleStopIcon(btn)
           ) {
             return true;
           }
         }
       }
 
-      // Composer / task-control "Stop" or "Pause" buttons (excluding audio/video players)
-      if ((aria === 'stop' || title === 'stop' || aria === 'pause' || title === 'pause') &&
-          !(btn.closest && btn.closest('audio, video, [class*="audio"], [class*="player"], [class*="tts"]'))) {
+      // Composer / task-control "Stop" or "Pause" buttons (excluding audio/video/mic/dictation controls)
+      if (aria === 'stop' || title === 'stop' || aria === 'pause' || title === 'pause') {
         if (btn.closest && btn.closest('form, fieldset, [class*="composer"], [class*="input-area"], [class*="prompt"], [class*="task"], [class*="agent"]')) {
           return true;
         }
@@ -560,6 +716,7 @@
     const nodes = document.body.querySelectorAll(STREAMING_INDICATOR_SELECTOR);
     for (const el of nodes) {
       if (el.closest && el.closest('nav, aside, [role="navigation"], mat-sidenav, .sidenav')) continue;
+      if (el.closest && el.closest(IGNORED_BUSY_SELECTOR)) continue;
       if (!isElementVisible(el, { ignoreDisabled: true })) continue;
       return true;
     }
@@ -623,8 +780,9 @@
     const workingReason = hasStopBtn ? 'stop-btn' : hasStreamingDom ? 'streaming-dom' : (turnId && busy ? busyReason : '');
     const working = streaming || (Boolean(turnId) && busy);
     const now = Date.now();
-    const quietMs = lastContentMutationAt > 0 ? Math.max(0, now - lastContentMutationAt) : 99999;
-    const isEmptyLanding = isNewChatLandingPath(location.pathname, platform) && !hasAnyAssistantResponseNode();
+    const quietMs = turnLastMutationAt > 0 ? Math.max(0, now - turnLastMutationAt) : 0;
+    const hasAssistantNodes = hasAnyAssistantResponseNode();
+    const isEmptyLanding = isNewChatLandingPath(location.pathname, platform) && !hasAssistantNodes;
     return {
       platform,
       approvals,
@@ -633,6 +791,7 @@
       busy,
       working,
       workingReason,
+      hasAssistantNodes,
       isEmptyLanding,
       quietMs,
       title: document.title || platform,
@@ -651,7 +810,7 @@
           Math.min(4, Math.floor(quietMs / 800))
         ]
       : null;
-    return JSON.stringify([s.route, s.turnId, s.phase, s.stoppedAt, settleBucket, s.approvals.map(a => a.id), s.freezeLock, s.tabFocused]);
+    return JSON.stringify([s.route, s.turnId, s.phase, s.stoppedAt, Boolean(s.sawStreaming), Boolean(s.hasTurnOutput), Boolean(s.isEmptyLanding), settleBucket, s.approvals.map(a => a.id), s.freezeLock, s.tabFocused]);
   }
 
   function publishSnapshot(snapshot) {
@@ -683,6 +842,8 @@
     handleRouteTransitionIfNeeded(detectPlatform(), Date.now());
     if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
     if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
+    if (confirmTimer) { clearTimeout(confirmTimer); confirmTimer = null; }
+    if (navGraceTimer) { clearTimeout(navGraceTimer); navGraceTimer = null; }
     const state = inspectPageState();
     const now = state.timestamp;
     lastScanAt = now;
@@ -706,53 +867,154 @@
     for (const key of activePromptSignatures.keys()) if (!current.has(key)) activePromptSignatures.delete(key);
     hasActivePrompt = approvals.length > 0;
 
-    if (state.streaming) {
-      if (!turnId || phase === 'finished') { turnId = crypto.randomUUID(); sawStreaming = false; }
-      sawStreaming = true;
+    const prevHadAssistant = hadAssistantNodes;
+    hadAssistantNodes = state.hasAssistantNodes;
+
+    // Reset stale turns when clearing to an empty landing page or unmounting chat messages on the same pathname
+    if (phase === 'settling' && state.isEmptyLanding) {
+      resetTurnState(now, true);
+    } else if (state.isEmptyLanding && !state.streaming && !state.busy && (turnId || phase !== 'idle')) {
+      resetTurnState(now, true);
+    } else if (prevHadAssistant && !state.hasAssistantNodes && !state.streaming && (turnId || phase !== 'idle')) {
+      resetTurnState(now, true);
     }
+
+    const inNavGrace = now - lastRouteChangeAt < NAV_GRACE_MS;
+
     if (hasActivePrompt) {
-      if (!turnId || phase === 'finished') { turnId = crypto.randomUUID(); sawStreaming = state.streaming; }
+      if (!turnId || phase === 'finished') {
+        resetTurnState(now, false);
+        turnId = crypto.randomUUID();
+      }
+      if (state.streaming && !inNavGrace) {
+        if (!streamingFirstSeenAt) streamingFirstSeenAt = now;
+        streamingHits += 1;
+        if ((streamingHits >= 2 && now - streamingFirstSeenAt >= MIN_STREAMING_MS) ||
+            (turnHasOutput && streamingFirstSeenAt > 0)) {
+          sawStreaming = true;
+        }
+      }
       phase = 'approval';
       stoppedAt = 0;
-    } else if (state.streaming || (turnId && phase !== 'finished' && state.busy)) {
+    } else if (state.streaming && !inNavGrace) {
+      if (!turnId || phase === 'finished') {
+        resetTurnState(now, false);
+        turnId = crypto.randomUUID();
+      }
+      if (!streamingFirstSeenAt) streamingFirstSeenAt = now;
+      streamingHits += 1;
+      if ((streamingHits >= 2 && now - streamingFirstSeenAt >= MIN_STREAMING_MS) ||
+          (turnHasOutput && streamingFirstSeenAt > 0)) {
+        sawStreaming = true;
+      }
       phase = 'working';
       stoppedAt = 0;
-    } else if (turnId && sawStreaming && phase !== 'finished') {
-      if (phase !== 'settling') stoppedAt = now;
-      phase = 'settling';
-    } else if (phase !== 'finished') {
-      phase = 'idle';
-      turnId = null;
+    } else if (turnId && phase !== 'finished' && state.busy && !inNavGrace && (sawStreaming || streamingFirstSeenAt > 0)) {
+      if (turnHasOutput && streamingFirstSeenAt > 0) sawStreaming = true;
+      phase = 'working';
       stoppedAt = 0;
-      sawStreaming = false;
+    } else if (turnId && phase !== 'finished' && !state.isEmptyLanding && (sawStreaming || (streamingFirstSeenAt > 0 && turnHasOutput))) {
+      if (turnHasOutput) sawStreaming = true;
+      if (phase !== 'settling') stoppedAt = now;
+      if (!turnHasOutput && now - stoppedAt >= NO_OUTPUT_GRACE_MS) {
+        resetTurnState(now, false);
+      } else {
+        phase = 'settling';
+      }
+    } else if (phase !== 'finished') {
+      resetTurnState(now, false);
     }
+
+    const quietMs = turnLastMutationAt > 0 ? Math.max(0, now - turnLastMutationAt) : 0;
     lastSnapshot = {
       watcherId, watcherStartedAt, seq: ++sequence, route: location.pathname,
-      turnId, phase, stoppedAt, sawStreaming, approvals,
+      turnId, phase, stoppedAt, sawStreaming, hasTurnOutput: turnHasOutput,
+      isEmptyLanding: state.isEmptyLanding, approvals,
       platform: state.platform, title: state.title, tabFocused: state.tabFocused,
-      timestamp: now, quietMs: state.quietMs, freezeLock: freezeLockStatus, lastSendError,
+      timestamp: now, quietMs, freezeLock: freezeLockStatus, lastSendError,
       workingReason: phase === 'working' ? state.workingReason : ''
     };
     if (publish) publishSnapshot(lastSnapshot);
-    if (phase === 'settling' && sawStreaming && turnId && stoppedAt > 0 && !hasActivePrompt) {
-      const remainingSettle = Math.max(0, SETTLE_MS - (now - stoppedAt));
-      const remainingQuiet = Math.max(0, QUIET_MS - state.quietMs);
-      const waitMs = Math.max(remainingSettle, remainingQuiet);
-      if (waitMs > 0) {
+    if (inNavGrace && state.streaming && !hasActivePrompt) {
+      const waitMs = Math.max(0, NAV_GRACE_MS - (now - lastRouteChangeAt));
+      navGraceTimer = setTimeout(() => { navGraceTimer = null; scanDom(); }, waitMs + 40);
+    } else if (phase === 'working' && state.streaming && !sawStreaming && streamingFirstSeenAt > 0) {
+      const waitMs = Math.max(0, MIN_STREAMING_MS - (now - streamingFirstSeenAt));
+      confirmTimer = setTimeout(() => { confirmTimer = null; scanDom(); }, waitMs + 40);
+    } else if (phase === 'settling' && turnId && stoppedAt > 0 && !hasActivePrompt) {
+      if (turnHasOutput && turnLastMutationAt > 0 && sawStreaming) {
+        const remainingSettle = Math.max(0, SETTLE_MS - (now - stoppedAt));
+        const remainingQuiet = Math.max(0, QUIET_MS - quietMs);
+        const waitMs = Math.max(remainingSettle, remainingQuiet);
+        if (waitMs > 0) {
+          settleTimer = setTimeout(() => { settleTimer = null; scanDom(); }, waitMs + 80);
+        }
+      } else if (!turnHasOutput) {
+        const waitMs = Math.max(0, NO_OUTPUT_GRACE_MS - (now - stoppedAt));
         settleTimer = setTimeout(() => { settleTimer = null; scanDom(); }, waitMs + 80);
       }
     }
     return lastSnapshot;
   }
 
-  function isContentMutationTarget(node) {
-    const el = node && node.nodeType === Node.ELEMENT_NODE ? node : (node && node.parentElement);
-    if (!el || !el.closest) return false;
-    // Ignore user typing inside composer inputs or unrelated sidebars/tooltips
-    if (el.closest('textarea, input, [contenteditable="true"], nav, aside, [role="navigation"], mat-sidenav, .cdk-overlay-container')) {
+  function nodeHasMeaningfulContent(node, budget = { left: 50 }) {
+    if (!node || budget.left <= 0) return false;
+    budget.left -= 1;
+    if (node.nodeType === Node.TEXT_NODE) {
+      return Boolean(node.nodeValue && node.nodeValue.trim().length > 0);
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return false;
+    if (node.matches && (node.matches(NON_CONTENT_CHROME_SELECTOR) || node.matches(USER_TURN_SELECTOR) || node.matches(ICON_NODE_SELECTOR))) {
       return false;
     }
-    return Boolean(el.closest(CHAT_WORK_SCOPE_SELECTOR));
+    const tag = String(node.tagName || '').toLowerCase();
+    if (tag === 'img' || tag === 'canvas' || tag === 'video' || tag === 'iframe' || tag === 'table' || tag === 'pre' || tag === 'code') {
+      return true;
+    }
+    const children = node.childNodes;
+    if (!children || children.length === 0) {
+      return Boolean(node.textContent && node.textContent.trim().length > 0);
+    }
+    for (const child of children) {
+      if (nodeHasMeaningfulContent(child, budget)) return true;
+    }
+    return false;
+  }
+
+  function isRealContentMutation(m) {
+    const targetEl = m.target && m.target.nodeType === Node.ELEMENT_NODE ? m.target : (m.target && m.target.parentElement);
+    if (!targetEl || !targetEl.closest) return { isContent: false, isAssistant: false };
+    if (targetEl.closest(NON_CONTENT_CHROME_SELECTOR) || targetEl.closest(USER_TURN_SELECTOR)) {
+      return { isContent: false, isAssistant: false };
+    }
+    if (!targetEl.closest(CHAT_WORK_SCOPE_SELECTOR)) {
+      return { isContent: false, isAssistant: false };
+    }
+
+    let meaningful = false;
+    if (m.type === 'characterData') {
+      meaningful = Boolean(m.target.nodeValue && m.target.nodeValue.trim().length > 0);
+    } else if (m.type === 'childList' && m.addedNodes && m.addedNodes.length > 0) {
+      for (const n of m.addedNodes) {
+        if (nodeHasMeaningfulContent(n)) {
+          meaningful = true;
+          break;
+        }
+      }
+    }
+    if (!meaningful) return { isContent: false, isAssistant: false };
+
+    let isAssistant = Boolean(targetEl.closest(ASSISTANT_RESPONSE_STRICT_SELECTOR));
+    if (!isAssistant && m.type === 'childList' && m.addedNodes) {
+      for (const n of m.addedNodes) {
+        if (n.nodeType === Node.ELEMENT_NODE && n.matches &&
+            (n.matches(ASSISTANT_RESPONSE_STRICT_SELECTOR) || (n.querySelector && n.querySelector(ASSISTANT_RESPONSE_STRICT_SELECTOR)))) {
+          isAssistant = true;
+          break;
+        }
+      }
+    }
+    return { isContent: true, isAssistant };
   }
 
   function scheduleScan(mutations) {
@@ -764,11 +1026,27 @@
         [...m.addedNodes, ...m.removedNodes].some(n => n.nodeType === Node.ELEMENT_NODE)) ||
         (m.type === 'attributes' && ['role','type'].includes(m.attributeName)));
       if (structureChanged) structureDirty = true;
+      const inNavGrace = now - lastRouteChangeAt < NAV_GRACE_MS;
       for (const m of mutations) {
-        if (m.type === 'characterData' || (m.type === 'childList' && (m.addedNodes.length > 0 || m.removedNodes.length > 0))) {
-          if (isContentMutationTarget(m.target)) {
+        if (m.type === 'characterData' || (m.type === 'childList' && m.addedNodes && m.addedNodes.length > 0)) {
+          const info = isRealContentMutation(m);
+          if (info.isContent) {
             lastContentMutationAt = now;
-            break;
+            if (turnId && phase !== 'finished' && !inNavGrace) {
+              if (info.isAssistant) {
+                turnHasOutput = true;
+                turnLastMutationAt = now;
+                break;
+              }
+              if (sawStreaming) {
+                turnHasOutput = true;
+                turnLastMutationAt = now;
+              } else if (turnHasOutput) {
+                turnLastMutationAt = now;
+              }
+            } else {
+              break;
+            }
           }
         }
       }
@@ -813,6 +1091,8 @@
         phase = 'finished';
         sawStreaming = false;
         if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
+        if (confirmTimer) { clearTimeout(confirmTimer); confirmTimer = null; }
+        if (navGraceTimer) { clearTimeout(navGraceTimer); navGraceTimer = null; }
       }
       sendResponse({ ok: true });
       return false;
@@ -901,6 +1181,8 @@
     clearInterval(sweepInterval);
     if (scanTimer) clearTimeout(scanTimer);
     if (settleTimer) clearTimeout(settleTimer);
+    if (confirmTimer) clearTimeout(confirmTimer);
+    if (navGraceTimer) clearTimeout(navGraceTimer);
     releaseAntiFreezeWebLock();
     document.removeEventListener('animationend', scheduleScan, true);
     document.removeEventListener('transitionend', scheduleScan, true);

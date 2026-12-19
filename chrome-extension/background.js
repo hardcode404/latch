@@ -2,7 +2,7 @@
 'use strict';
 
 const LATCH_NOTIFIER_URL = 'http://127.0.0.1:3789';
-const WORKER_PROTOCOL_VERSION = 17;
+const WORKER_PROTOCOL_VERSION = 18;
 importScripts('notifier-state.js');
 const ACTIVE_POLL_INTERVAL_MS = 2000;
 const KEEPALIVE_ALARM_NAME = 'latch-poll-chat-tabs';
@@ -91,7 +91,7 @@ async function processSnapshot(tab, snapshot) {
       diagnostic('watcher-message-error', tabId, snapshot.lastSendError);
     }
     const scopeChanged = previous && (previous.watcherId !== state.watcherId ||
-      (previous.route !== state.route && !(state.turnId && previous.turnId === state.turnId)));
+      (previous.route !== state.route && !VBNotifierState.isPreservedTurnAcrossRoute(previous, state)));
     if (scopeChanged) await dismissLatchToastForTab(tabId);
     else {
       await dismissLatchToastForTab(tabId, entry =>
@@ -136,6 +136,8 @@ async function getDiagnostics() {
     tabId: Number(k.slice(WATCH_KEY.length)), platform: v.platform, phase: v.phase,
     lastScan: v.timestamp, freezeLock: v.freezeLock, error: v.lastSendError,
     workingReason: v.workingReason || '',
+    hasTurnOutput: Boolean(v.hasTurnOutput),
+    isEmptyLanding: Boolean(v.isEmptyLanding),
     pending: Object.values(v.events || {}).filter(e => e.status === 'pending').length,
     failed: Object.values(v.events || {}).filter(e => e.status === 'failed').length
   }));

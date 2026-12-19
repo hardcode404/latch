@@ -2,7 +2,7 @@
 'use strict';
 
 const LATCH_NOTIFIER_URL = 'http://127.0.0.1:3789';
-const EXPECTED_WORKER_VERSION = 17;
+const EXPECTED_WORKER_VERSION = 18;
 const VALID_PRESETS = ['marimba', 'cadence', 'kalimba', 'ripple', 'bowl'];
 
 const el = (id) => document.getElementById(id);
@@ -212,6 +212,7 @@ function renderDiagnostics(res) {
     'Watchers: ' + tabs.length,
     ...tabs.map(t => (t.platform || 'AI Chat') + ' #' + t.tabId + ': ' + t.phase +
       (t.workingReason ? ' (' + t.workingReason + ')' : '') +
+      (t.phase === 'settling' && t.hasTurnOutput === false ? ' [no-output]' : '') +
       ' | scan ' + formatRelativeTime(t.lastScan) + ' | lock ' + (t.freezeLock || '?') +
       ' | pending ' + t.pending + ' | failed ' + t.failed + (t.error ? ' | ' + t.error : ''))
   ].join('\n');
