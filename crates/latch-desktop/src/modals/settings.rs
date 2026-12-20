@@ -1358,7 +1358,7 @@ fn render_tab_general(
                 .child(settings_toggle_row(
                     "chk-weekly-rotation",
                     "Weekly Security Check-In",
-                    "Remind weekly to rotate auth tokens and Tailscale hostname prefix",
+                    "Remind weekly to rotate auth tokens and Tailscale URL path",
                     d.weekly_rotation_reminder,
                     true,
                     p,

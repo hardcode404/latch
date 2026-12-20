@@ -137,6 +137,7 @@ pub fn render_workspace_header(
     let store_m_tun = store.clone();
     let id_m_tun = inst_id.clone();
     let store_m_rot = store.clone();
+    let id_m_rot = inst_id.clone();
     let store_m_del = store.clone();
     let id_m_del = inst_id.clone();
 
@@ -575,7 +576,7 @@ pub fn render_workspace_header(
                             .when(is_tailscale, |this| {
                                 this.child(dropdown_item(
                                     "ho-rotate-ts",
-                                    "Rotate Tailscale Hostname…",
+                                    "Rotate Tailscale URL Path…",
                                     Some(IconName::Shield),
                                     false,
                                     false,
@@ -584,15 +585,15 @@ pub fn render_workspace_header(
                                         store_m_rot.update(cx, |s, cx| {
                                             s.open_popup = None;
                                             s.push_toast(
-                                                "Rotating Tailscale hostname…",
+                                                "Rotating Tailscale URL path…",
                                                 ToastKind::Info,
                                                 cx,
                                             );
                                         });
                                         CoreBridge::global(cx).clone().invoke_toast(
-                                            "latch:rotate-tailscale-hostname",
-                                            vec![json!("")],
-                                            Some("Tailscale hostname rotated".to_string()),
+                                            "latch:rotate-tailscale-path",
+                                            vec![json!({ "instanceId": id_m_rot })],
+                                            Some("Tailscale URL path rotated — copy updated MCP URL".to_string()),
                                             cx,
                                         );
                                     },

@@ -494,6 +494,37 @@ impl CoreState {
                 let custom = first.as_str().unwrap_or("");
                 DispatchOutcome::ok(id, mgr.rotate_tailscale_hostname(custom).await)
             }
+            "latch:rotate-tailscale-path" => {
+                let (inst_id, custom_path) = if first.is_object() {
+                    (
+                        first
+                            .get("instanceId")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        first.get("path").and_then(Value::as_str).unwrap_or(""),
+                    )
+                } else {
+                    (
+                        first.as_str().unwrap_or(""),
+                        req.args.get(1).and_then(Value::as_str).unwrap_or(""),
+                    )
+                };
+                let id_opt = if inst_id.trim().is_empty() {
+                    None
+                } else {
+                    Some(inst_id)
+                };
+                let res = mgr.rotate_tailscale_path(id_opt, custom_path).await;
+                if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                    DispatchOutcome::ok(id, res)
+                } else {
+                    let err = res
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Failed to rotate Tailscale URL path.");
+                    DispatchOutcome::err(id, err)
+                }
+            }
             "latch:get-workspace-intel" => {
                 let mgr_bg = mgr.clone();
                 let arg = first.clone();

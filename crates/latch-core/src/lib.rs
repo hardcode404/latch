@@ -25,8 +25,11 @@ pub use notifier::{
 pub use power::{execute_system_power_action, get_power_command_spec, normalize_power_action};
 pub use storage::{migrate_legacy_home_if_needed, MigrationReport};
 pub use tunnels::{
-    build_tailscale_public_url, compute_tunnel_backoff_ms, ensure_cloudflared_binary,
-    extract_tailscale_action_url, extract_trycloudflare_url, find_cloudflared_binary,
-    find_tailscale_binary, get_tailscale_status, rotate_tailscale_hostname,
-    sanitize_tailscale_hostname, ActiveTunnel, TAILSCALE_HTTPS_PORTS,
+    build_tailscale_funnel_args, build_tailscale_funnel_off_args, build_tailscale_public_url,
+    build_tailscale_public_url_with_path, cleanup_stale_tailscale_funnel_paths,
+    compute_tunnel_backoff_ms, ensure_cloudflared_binary, extract_tailscale_action_url,
+    extract_trycloudflare_url, find_cloudflared_binary, find_stale_tailscale_paths,
+    find_tailscale_binary, generate_random_tailscale_path, get_tailscale_status,
+    rotate_tailscale_hostname, sanitize_tailscale_hostname, sanitize_tailscale_path, ActiveTunnel,
+    TAILSCALE_HTTPS_PORTS,
 };

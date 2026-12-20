@@ -1121,8 +1121,8 @@
 
           ${isTs ? `
             <div style="border-top:1px solid var(--border); padding-top:12px;">
-              <span class="field-label">Tailscale Hostname</span>
-              <button id="mBtnRotateTs" class="btn btn-secondary btn-block btn-sm">Rotate Tailscale Hostname (latch-xxxxxx)</button>
+              <span class="field-label">Tailscale URL Path</span>
+              <button id="mBtnRotateTs" class="btn btn-secondary btn-block btn-sm" type="button">Rotate Tailscale URL Path</button>
             </div>
           ` : ''}
           ${sessExp ? `<div class="muted" style="text-align:center;">Mobile session valid until ${esc(sessExp)}</div>` : ''}
@@ -1174,12 +1174,14 @@
       if ($('mBtnRotateTs')) {
         $('mBtnRotateTs').onclick = () => {
           openConfirm(
-            'Rotate Tailscale Hostname?',
-            'Change this PC\'s Tailscale MagicDNS prefix to a fresh random latch-xxxxxx name and re-sync Funnel?',
+            'Rotate Tailscale URL Path?',
+            `Generate a fresh random Funnel path prefix (/<random>) for "${inst.name}" without renaming this PC? Existing AI connectors will stop working until updated with the new MCP URL.`,
             async () => {
-              showToast('Rotating Tailscale hostname…');
-              const res = await api('/api/tailscale/rotate-hostname', { method: 'POST', body: '{}' });
-              showToast(res.dnsName ? `Rotated to ${res.dnsName}` : 'Tailscale hostname rotated');
+              showToast('Rotating Tailscale URL path…');
+              const res = await api(`/api/instances/${encodeURIComponent(inst.id)}/tailscale/rotate-path`, { method: 'POST', body: '{}' });
+              const nextMcp = res.mcpUrl || (res.instance && res.instance.mcpUrl);
+              if (nextMcp) await copyText(nextMcp);
+              showToast(res.pathPrefix ? `Rotated to ${res.pathPrefix}${nextMcp ? ' & copied MCP URL' : ''}` : 'Tailscale URL path rotated');
             }
           );
         };

@@ -33,9 +33,11 @@ use crate::storage::{
     save_slim_step_snapshot, unix_ms,
 };
 use crate::tunnels::{
-    build_tailscale_public_url, ensure_cloudflared_binary, get_tailscale_status,
-    rotate_tailscale_hostname, spawn_cloudflare_tunnel, spawn_tailscale_tunnel, ActiveTunnel,
-    TunnelCallback, TunnelCallbackEvent, TAILSCALE_HTTPS_PORTS,
+    build_tailscale_public_url_with_path, cleanup_stale_tailscale_funnel_paths,
+    ensure_cloudflared_binary, find_tailscale_binary, generate_random_tailscale_path,
+    get_tailscale_status, rotate_tailscale_hostname, sanitize_tailscale_path,
+    spawn_cloudflare_tunnel, spawn_tailscale_tunnel, ActiveTunnel, TunnelCallback,
+    TunnelCallbackEvent, TAILSCALE_HTTPS_PORTS,
 };
 
 const CMD_INLINE_OUTPUT_LIMIT: usize = 8192;
@@ -100,6 +102,7 @@ pub struct InstanceConfig {
     pub approval_mode: String,
     pub tunnel_provider: String,
     pub tailscale_https_port: u16,
+    pub tailscale_path_prefix: String,
     pub tunnel_mode: String,
     pub tunnel_token: String,
     pub fixed_public_url: String,
@@ -126,6 +129,7 @@ impl Default for InstanceConfig {
             approval_mode: "default".to_string(),
             tunnel_provider: "cloudflare".to_string(),
             tailscale_https_port: 0,
+            tailscale_path_prefix: String::new(),
             tunnel_mode: "quick".to_string(),
             tunnel_token: String::new(),
             fixed_public_url: String::new(),
@@ -922,6 +926,15 @@ impl InstanceManager {
                 should_save = true;
             }
             let cfg = inst.config.clone();
+            let base_path = if cfg.tunnel_provider == "tailscale" {
+                sanitize_tailscale_path(&cfg.tailscale_path_prefix)
+            } else {
+                String::new()
+            };
+            let _ = inst.send_control(json!({
+                "type": "update-public-base-path",
+                "path": base_path
+            }));
             if should_save {
                 save_instances_to_disk(&self.inner.latch_home, &st.instances, &st.instance_order);
             }
@@ -1015,6 +1028,7 @@ impl InstanceManager {
                 ts_path_opt,
                 cfg.port,
                 cfg.tailscale_https_port,
+                cfg.tailscale_path_prefix.clone(),
                 Arc::clone(&self.inner.tunnel_health_interval_sec),
                 callback,
             );
@@ -1153,7 +1167,11 @@ impl InstanceManager {
                 } else {
                     443
                 };
-                let new_url = build_tailscale_public_url(&dns_name, hp);
+                let new_url = build_tailscale_public_url_with_path(
+                    &dns_name,
+                    hp,
+                    &inst.config.tailscale_path_prefix,
+                );
                 if !new_url.is_empty() {
                     inst.config.last_public_url = new_url.clone();
                     if !inst.public_url.is_empty() {
@@ -1193,6 +1211,243 @@ impl InstanceManager {
             "previousDnsName": prev_dns,
             "dnsName": dns_name,
             "updatedInstanceIds": updated_ids
+        })
+    }
+
+    pub async fn rotate_tailscale_path(
+        &self,
+        target_instance_id: Option<&str>,
+        custom_path: &str,
+    ) -> Value {
+        let requested_path = if !custom_path.trim().is_empty() {
+            let clean = sanitize_tailscale_path(custom_path);
+            if clean.is_empty() {
+                return json!({
+                    "ok": false,
+                    "error": "Invalid URL path. Use letters, numbers, underscores, or hyphens."
+                });
+            }
+            Some(clean)
+        } else {
+            None
+        };
+
+        let custom_bin = self.get_settings_struct().tailscale_path;
+        let opt = if custom_bin.trim().is_empty() {
+            None
+        } else {
+            Some(custom_bin.as_str())
+        };
+        let status = get_tailscale_status(opt).await;
+        let dns_name = status
+            .get("dnsName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('.')
+            .to_string();
+        let bin_opt = find_tailscale_binary(opt);
+
+        struct PendingPathRotation {
+            id: String,
+            new_path: String,
+            https_port: u16,
+            local_port: u16,
+            needs_restart: bool,
+        }
+        struct PreparedPathRotation {
+            changes: Vec<PendingPathRotation>,
+            first_path: String,
+            first_url: String,
+        }
+
+        let target_id = target_instance_id.map(str::trim).filter(|s| !s.is_empty());
+        let prep: Result<PreparedPathRotation, String> = {
+            let mut st = self.inner.state.lock().unwrap();
+            let max_logs = st.settings.max_log_lines as usize;
+            let mut existing_paths: HashSet<String> = st
+                .instances
+                .values()
+                .filter(|i| i.config.tunnel_provider == "tailscale")
+                .map(|i| sanitize_tailscale_path(&i.config.tailscale_path_prefix))
+                .filter(|p| !p.is_empty())
+                .collect();
+
+            let target_ids: Vec<String> = if let Some(tid) = target_id {
+                match st.instances.get(tid) {
+                    Some(inst) if inst.config.tunnel_provider == "tailscale" => {
+                        vec![tid.to_string()]
+                    }
+                    Some(_) => {
+                        return json!({
+                            "ok": false,
+                            "error": "Instance is not using Tailscale Funnel."
+                        });
+                    }
+                    None => {
+                        return json!({
+                            "ok": false,
+                            "error": "Instance not found."
+                        });
+                    }
+                }
+            } else {
+                st.instance_order
+                    .iter()
+                    .filter(|id| {
+                        st.instances
+                            .get(*id)
+                            .is_some_and(|i| i.config.tunnel_provider == "tailscale")
+                    })
+                    .cloned()
+                    .collect()
+            };
+
+            if target_ids.is_empty() {
+                Err("No Tailscale Funnel instances configured.".to_string())
+            } else {
+                let mut changes = Vec::new();
+                let mut first_path = String::new();
+                let mut first_url = String::new();
+                for id in &target_ids {
+                    let Some(inst) = st.instances.get_mut(id) else {
+                        continue;
+                    };
+                    let old_path = sanitize_tailscale_path(&inst.config.tailscale_path_prefix);
+                    let new_path = if let Some(ref cp) = requested_path {
+                        cp.clone()
+                    } else {
+                        let mut picked = generate_random_tailscale_path();
+                        for _ in 0..8 {
+                            if picked != old_path && !existing_paths.contains(&picked) {
+                                break;
+                            }
+                            picked = generate_random_tailscale_path();
+                        }
+                        picked
+                    };
+                    existing_paths.insert(new_path.clone());
+                    inst.config.tailscale_path_prefix = new_path.clone();
+                    let _ = inst.send_control(json!({
+                        "type": "update-public-base-path",
+                        "path": new_path
+                    }));
+
+                    let hp = if TAILSCALE_HTTPS_PORTS.contains(&inst.config.tailscale_https_port) {
+                        inst.config.tailscale_https_port
+                    } else {
+                        443
+                    };
+                    let new_url = if !dns_name.is_empty() {
+                        build_tailscale_public_url_with_path(&dns_name, hp, &new_path)
+                    } else {
+                        let existing = if !inst.public_url.is_empty() {
+                            inst.public_url.as_str()
+                        } else {
+                            inst.config.last_public_url.as_str()
+                        };
+                        if let Some(after_scheme) = existing.strip_prefix("https://") {
+                            let host_port = after_scheme.split('/').next().unwrap_or("");
+                            if !host_port.is_empty() {
+                                format!("https://{host_port}{new_path}")
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        }
+                    };
+                    if !new_url.is_empty() {
+                        inst.config.last_public_url = new_url.clone();
+                        if !inst.public_url.is_empty() {
+                            inst.public_url = new_url.clone();
+                        }
+                    }
+                    let _ = push_log_entry(
+                        inst,
+                        "tunnel",
+                        "warn",
+                        &format!(
+                            "Tailscale Funnel URL path rotated to \"{new_path}\" (device hostname unchanged)."
+                        ),
+                        max_logs,
+                    );
+                    let needs_restart = inst.server_status == "online"
+                        || inst.tunnel_status == "online"
+                        || inst.tunnel_status == "connecting";
+                    if first_path.is_empty() {
+                        first_path = new_path.clone();
+                        first_url = new_url;
+                    }
+                    changes.push(PendingPathRotation {
+                        id: id.clone(),
+                        new_path,
+                        https_port: hp,
+                        local_port: inst.config.port,
+                        needs_restart,
+                    });
+                }
+                save_instances_to_disk(&self.inner.latch_home, &st.instances, &st.instance_order);
+                Ok(PreparedPathRotation {
+                    changes,
+                    first_path,
+                    first_url,
+                })
+            }
+        };
+
+        let PreparedPathRotation {
+            changes,
+            first_path,
+            first_url,
+        } = match prep {
+            Ok(v) => v,
+            Err(error) => return json!({ "ok": false, "error": error }),
+        };
+
+        let _ = self.update_settings(json!({ "tailscaleDomainRotatedAt": unix_ms() }), false);
+
+        let mut updated_ids = Vec::with_capacity(changes.len());
+        for change in &changes {
+            updated_ids.push(change.id.clone());
+            if change.needs_restart {
+                let _ = self.regenerate_tunnel(&change.id).await;
+            } else if let Some(ref bin) = bin_opt {
+                if !dns_name.is_empty() {
+                    cleanup_stale_tailscale_funnel_paths(
+                        bin,
+                        &dns_name,
+                        change.https_port,
+                        change.local_port,
+                        &change.new_path,
+                    )
+                    .await;
+                }
+            }
+        }
+        let mut first_instance = Value::Null;
+        for id in &updated_ids {
+            if let Some(ser) = self.get_instance(id) {
+                if first_instance.is_null() {
+                    first_instance = ser.clone();
+                }
+                self.emit(CoreEvent::InstanceUpdated(ser));
+            }
+        }
+        let mcp_url = first_instance
+            .get("mcpUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        json!({
+            "ok": true,
+            "pathPrefix": first_path,
+            "dnsName": dns_name,
+            "publicUrl": first_url,
+            "mcpUrl": mcp_url,
+            "updatedInstanceIds": updated_ids,
+            "instance": first_instance
         })
     }
 
@@ -1319,6 +1574,14 @@ impl InstanceManager {
             .env(
                 "LATCH_EXTERNAL_MCPS",
                 serde_json::to_string(&settings.external_mcps).unwrap_or_else(|_| "[]".into()),
+            )
+            .env(
+                "LATCH_PUBLIC_BASE_PATH",
+                if cfg.tunnel_provider == "tailscale" {
+                    sanitize_tailscale_path(&cfg.tailscale_path_prefix)
+                } else {
+                    String::new()
+                },
             );
 
         let mut child = cmd
@@ -3055,6 +3318,10 @@ impl InstanceManager {
             .get("customHostname")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let custom_path = opts
+            .get("customPath")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let mut rotated_tokens = Vec::new();
         if rotate_tokens {
             let ids: Vec<String> = opts
@@ -3079,7 +3346,11 @@ impl InstanceManager {
             }
         }
         let tailscale = if rotate_ts {
-            self.rotate_tailscale_hostname(custom_hostname).await
+            if !custom_hostname.trim().is_empty() {
+                self.rotate_tailscale_hostname(custom_hostname).await
+            } else {
+                self.rotate_tailscale_path(None, custom_path).await
+            }
         } else {
             Value::Null
         };
@@ -4450,6 +4721,7 @@ fn serialize_instance(
         "approvalMode": c.approval_mode,
         "tunnelProvider": c.tunnel_provider,
         "tailscaleHttpsPort": c.tailscale_https_port,
+        "tailscalePathPrefix": c.tailscale_path_prefix,
         "tunnelMode": c.tunnel_mode,
         "fixedPublicUrl": c.fixed_public_url,
         "lastPublicUrl": c.last_public_url,
@@ -5687,6 +5959,131 @@ mod tests {
             );
             assert!(rt.commands.contains_key("cmd-sub"));
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn rotate_tailscale_path_updates_prefix_urls_and_emits_control_msg() {
+        let tmp = std::env::temp_dir().join(format!("latch-ts-path-{}", generate_auth_token()));
+        let home = tmp.join("home");
+        let proj = tmp.join("proj");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+
+        // Point tailscalePath at a non-executable dummy file so the test never invokes real tailscale.
+        let dummy_ts = tmp.join("dummy-tailscale.txt");
+        fs::write(&dummy_ts, b"").unwrap();
+
+        let mgr = InstanceManager::new(
+            tokio::runtime::Handle::current(),
+            Some(home.clone()),
+            None,
+            String::new(),
+            None,
+        );
+        let _ = mgr.update_settings(
+            json!({ "tailscalePath": dummy_ts.to_string_lossy() }),
+            false,
+        );
+
+        let inst_ts = mgr
+            .add_instance(&json!({
+                "projectDir": proj.to_string_lossy(),
+                "name": "TsProj",
+                "autoStart": false
+            }))
+            .unwrap();
+        let ts_id = inst_ts["id"].as_str().unwrap().to_string();
+        mgr.set_tunnel_provider(&ts_id, "tailscale").unwrap();
+
+        let inst_cf = mgr
+            .add_instance(&json!({
+                "projectDir": proj.to_string_lossy(),
+                "name": "CfProj",
+                "autoStart": false
+            }))
+            .unwrap();
+        let cf_id = inst_cf["id"].as_str().unwrap().to_string();
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Value>();
+        {
+            let mut st = mgr.inner.state.lock().unwrap();
+            let rt = st.instances.get_mut(&ts_id).unwrap();
+            rt.config.last_public_url = "https://reytr-pc.tailnet.ts.net".to_string();
+            rt.public_url = "https://reytr-pc.tailnet.ts.net".to_string();
+            rt.running = Some(RunningProc {
+                pid: None,
+                control_tx: ctrl_tx,
+            });
+        }
+
+        let err_cf = mgr.rotate_tailscale_path(Some(&cf_id), "").await;
+        assert_eq!(err_cf["ok"], false);
+        assert!(err_cf["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not using Tailscale"));
+
+        let err_missing = mgr.rotate_tailscale_path(Some("missing"), "").await;
+        assert_eq!(err_missing["ok"], false);
+        assert!(err_missing["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not found"));
+
+        let err_bad = mgr.rotate_tailscale_path(Some(&ts_id), "///").await;
+        assert_eq!(err_bad["ok"], false);
+        assert!(err_bad["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Invalid URL path"));
+
+        // Custom path rotation (sanitized)
+        let custom = mgr.rotate_tailscale_path(Some(&ts_id), "My_Path 1").await;
+        assert_eq!(custom["ok"], true, "{custom}");
+        assert_eq!(custom["pathPrefix"], "/my_path-1");
+        assert_eq!(custom["publicUrl"], "https://reytr-pc.tailnet.ts.net/my_path-1");
+        assert!(custom["mcpUrl"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("https://reytr-pc.tailnet.ts.net/my_path-1/mcp?token="));
+        assert_eq!(custom["updatedInstanceIds"], json!([ts_id]));
+        let msg = ctrl_rx
+            .try_recv()
+            .expect("should emit update-public-base-path control message");
+        assert_eq!(msg["type"], "update-public-base-path");
+        assert_eq!(msg["path"], "/my_path-1");
+
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(home.join("gui-instances.json")).unwrap())
+                .unwrap();
+        let saved_ts = saved["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == ts_id)
+            .unwrap();
+        assert_eq!(saved_ts["tailscalePathPrefix"], "/my_path-1");
+
+        // Drain settings-broadcast messages emitted by update_settings during the first rotation.
+        while ctrl_rx.try_recv().is_ok() {}
+
+        // Random rotation across all Tailscale instances replaces previous path without touching Cloudflare
+        let rand_res = mgr.rotate_tailscale_path(None, "").await;
+        assert_eq!(rand_res["ok"], true, "{rand_res}");
+        let new_prefix = rand_res["pathPrefix"].as_str().unwrap();
+        assert!(new_prefix.starts_with('/') && new_prefix.len() == 9, "{new_prefix}");
+        assert_ne!(new_prefix, "/my_path-1");
+        assert_eq!(
+            rand_res["publicUrl"],
+            format!("https://reytr-pc.tailnet.ts.net{new_prefix}")
+        );
+        assert_eq!(rand_res["updatedInstanceIds"], json!([ts_id]));
+        let msg2 = ctrl_rx
+            .try_recv()
+            .expect("should emit second update-public-base-path control message");
+        assert_eq!(msg2["path"], new_prefix);
 
         let _ = fs::remove_dir_all(&tmp);
     }

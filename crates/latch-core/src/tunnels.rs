@@ -35,7 +35,7 @@ pub type TunnelCallback = Arc<dyn Fn(TunnelCallbackEvent) + Send + Sync>;
 pub struct ActiveTunnel {
     stopped: Arc<AtomicBool>,
     child_pid: Arc<Mutex<Option<u32>>>,
-    tailscale_off: Option<(PathBuf, u16)>,
+    tailscale_off: Option<(PathBuf, u16, String)>,
 }
 
 impl ActiveTunnel {
@@ -45,17 +45,9 @@ impl ActiveTunnel {
         if let Some(p) = pid {
             kill_pid_tree(p);
         }
-        if let Some((bin, https_port)) = &self.tailscale_off {
-            let _ = exec_cmd_output(
-                bin,
-                &[
-                    "funnel".to_string(),
-                    format!("--https={https_port}"),
-                    "off".to_string(),
-                ],
-                Duration::from_secs(8),
-            )
-            .await;
+        if let Some((bin, https_port, path_prefix)) = &self.tailscale_off {
+            let args = build_tailscale_funnel_off_args(*https_port, path_prefix);
+            let _ = exec_cmd_output(bin, &args, Duration::from_secs(8)).await;
         }
     }
 }
@@ -104,14 +96,180 @@ pub fn extract_tailscale_action_url(text: &str) -> String {
 }
 
 pub fn build_tailscale_public_url(dns_name: &str, https_port: u16) -> String {
+    build_tailscale_public_url_with_path(dns_name, https_port, "")
+}
+
+pub fn build_tailscale_public_url_with_path(
+    dns_name: &str,
+    https_port: u16,
+    path_prefix: &str,
+) -> String {
     let clean = dns_name.trim().trim_end_matches('.');
     if clean.is_empty() {
         return String::new();
     }
-    if https_port == 443 || https_port == 0 {
+    let base = if https_port == 443 || https_port == 0 {
         format!("https://{clean}")
     } else {
         format!("https://{clean}:{https_port}")
+    };
+    let path = sanitize_tailscale_path(path_prefix);
+    if path.is_empty() {
+        base
+    } else {
+        format!("{base}{path}")
+    }
+}
+
+pub fn generate_random_tailscale_path() -> String {
+    format!("/{}", hex_encode(&random_bytes(4)))
+}
+
+pub fn sanitize_tailscale_path(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().trim_matches('/').to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let clipped: String = out.trim_matches('-').chars().take(63).collect();
+    let final_s = clipped.trim_end_matches('-');
+    if final_s.is_empty() {
+        String::new()
+    } else {
+        format!("/{final_s}")
+    }
+}
+
+pub fn build_tailscale_funnel_args(
+    https_port: u16,
+    local_port: u16,
+    path_prefix: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "funnel".to_string(),
+        "--bg".to_string(),
+        format!("--https={https_port}"),
+    ];
+    let path = sanitize_tailscale_path(path_prefix);
+    if !path.is_empty() {
+        args.push(format!("--set-path={path}"));
+    }
+    args.push(format!("http://127.0.0.1:{local_port}"));
+    args
+}
+
+pub fn build_tailscale_funnel_off_args(https_port: u16, path_prefix: &str) -> Vec<String> {
+    let mut args = vec!["funnel".to_string(), format!("--https={https_port}")];
+    let path = sanitize_tailscale_path(path_prefix);
+    if !path.is_empty() {
+        args.push(format!("--set-path={path}"));
+    }
+    args.push("off".to_string());
+    args
+}
+
+fn normalize_tailscale_mount_key(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+pub fn find_stale_tailscale_paths(
+    status: &Value,
+    dns_name: &str,
+    https_port: u16,
+    local_port: u16,
+    keep_path: &str,
+) -> Vec<String> {
+    let clean_dns = dns_name.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean_dns.is_empty() || https_port == 0 || local_port == 0 {
+        return Vec::new();
+    }
+    let target_host_key = format!("{clean_dns}:{https_port}");
+    let target_proxy = format!("http://127.0.0.1:{local_port}");
+    let keep_norm = {
+        let s = sanitize_tailscale_path(keep_path);
+        if s.is_empty() {
+            "/".to_string()
+        } else {
+            s
+        }
+    };
+    let Some(web) = status.get("Web").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let Some((_, entry)) = web
+        .iter()
+        .find(|(k, _)| k.to_ascii_lowercase() == target_host_key)
+    else {
+        return Vec::new();
+    };
+    let Some(handlers) = entry.get("Handlers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut stale: Vec<String> = handlers
+        .iter()
+        .filter_map(|(mount, cfg)| {
+            let proxy = cfg
+                .get("Proxy")
+                .and_then(Value::as_str)?
+                .trim()
+                .trim_end_matches('/');
+            if proxy != target_proxy {
+                return None;
+            }
+            if normalize_tailscale_mount_key(mount) == keep_norm {
+                return None;
+            }
+            Some(mount.clone())
+        })
+        .collect();
+    stale.sort();
+    stale
+}
+
+pub async fn cleanup_stale_tailscale_funnel_paths(
+    bin: &Path,
+    dns_name: &str,
+    https_port: u16,
+    local_port: u16,
+    keep_path: &str,
+) {
+    let Ok((true, _, stdout, _)) = exec_cmd_output(
+        bin,
+        &[
+            "funnel".to_string(),
+            "status".to_string(),
+            "--json".to_string(),
+        ],
+        Duration::from_secs(8),
+    )
+    .await
+    else {
+        return;
+    };
+    let Ok(status) = serde_json::from_str::<Value>(&stdout) else {
+        return;
+    };
+    for mount in find_stale_tailscale_paths(&status, dns_name, https_port, local_port, keep_path) {
+        let mut args = vec!["funnel".to_string(), format!("--https={https_port}")];
+        let trimmed = mount.trim();
+        if !trimmed.is_empty() && trimmed != "/" {
+            args.push(format!("--set-path={trimmed}"));
+        }
+        args.push("off".to_string());
+        let _ = exec_cmd_output(bin, &args, Duration::from_secs(8)).await;
     }
 }
 
@@ -985,6 +1143,7 @@ pub fn spawn_tailscale_tunnel(
     tailscale_path_setting: Option<String>,
     local_port: u16,
     https_port: u16,
+    path_prefix: String,
     health_interval_sec: Arc<AtomicU32>,
     cb: TunnelCallback,
 ) -> ActiveTunnel {
@@ -995,8 +1154,11 @@ pub fn spawn_tailscale_tunnel(
     } else {
         443
     };
+    let clean_path = sanitize_tailscale_path(&path_prefix);
     let bin_opt = find_tailscale_binary(tailscale_path_setting.as_deref());
-    let tailscale_off = bin_opt.clone().map(|b| (b, effective_port));
+    let tailscale_off = bin_opt
+        .clone()
+        .map(|b| (b, effective_port, clean_path.clone()));
 
     let stopped_task = Arc::clone(&stopped);
     rt_handle.spawn(async move {
@@ -1009,7 +1171,7 @@ pub fn spawn_tailscale_tunnel(
         cb(TunnelCallbackEvent::Log {
             level: "info".to_string(),
             message: format!(
-                "Starting Tailscale Funnel (HTTPS :{effective_port} -> 127.0.0.1:{local_port})..."
+                "Starting Tailscale Funnel (HTTPS :{effective_port}{clean_path} -> 127.0.0.1:{local_port})..."
             ),
         });
 
@@ -1045,17 +1207,20 @@ pub fn spawn_tailscale_tunnel(
             .unwrap_or("")
             .to_string();
 
-        let funnel_res = exec_cmd_output(
+        cleanup_stale_tailscale_funnel_paths(
             &bin,
-            &[
-                "funnel".to_string(),
-                "--bg".to_string(),
-                format!("--https={effective_port}"),
-                format!("http://127.0.0.1:{local_port}"),
-            ],
-            Duration::from_secs(25),
+            &dns_name,
+            effective_port,
+            local_port,
+            &clean_path,
         )
         .await;
+        if stopped_task.load(Ordering::SeqCst) {
+            return;
+        }
+
+        let funnel_args = build_tailscale_funnel_args(effective_port, local_port, &clean_path);
+        let funnel_res = exec_cmd_output(&bin, &funnel_args, Duration::from_secs(25)).await;
         if stopped_task.load(Ordering::SeqCst) {
             return;
         }
@@ -1071,7 +1236,8 @@ pub fn spawn_tailscale_tunnel(
                         });
                     }
                 }
-                let mut active_url = build_tailscale_public_url(&dns_name, effective_port);
+                let mut active_url =
+                    build_tailscale_public_url_with_path(&dns_name, effective_port, &clean_path);
                 cb(TunnelCallbackEvent::State {
                     status: "online".to_string(),
                     url: Some(active_url.clone()),
@@ -1101,7 +1267,8 @@ pub fn spawn_tailscale_tunnel(
                             action_url: None,
                         });
                     } else if let Some(dns) = st.get("dnsName").and_then(Value::as_str) {
-                        let latest = build_tailscale_public_url(dns, effective_port);
+                        let latest =
+                            build_tailscale_public_url_with_path(dns, effective_port, &clean_path);
                         if !latest.is_empty() && latest != active_url {
                             active_url = latest.clone();
                             cb(TunnelCallbackEvent::Ready { url: latest });
@@ -1216,6 +1383,65 @@ mod tests {
         assert_eq!(
             build_tailscale_public_url("my-pc.tailnet.ts.net", 8443),
             "https://my-pc.tailnet.ts.net:8443"
+        );
+        assert_eq!(
+            build_tailscale_public_url_with_path("my-pc.tailnet.ts.net.", 443, "/a1b2c3d4"),
+            "https://my-pc.tailnet.ts.net/a1b2c3d4"
+        );
+        assert_eq!(
+            build_tailscale_public_url_with_path("my-pc.tailnet.ts.net", 8443, "foo-bar/"),
+            "https://my-pc.tailnet.ts.net:8443/foo-bar"
+        );
+        assert_eq!(sanitize_tailscale_path(""), "");
+        assert_eq!(sanitize_tailscale_path("///"), "");
+        assert_eq!(sanitize_tailscale_path("/AbC_12!"), "/abc_12");
+        assert_eq!(sanitize_tailscale_path("../secret"), "/secret");
+        let gen = generate_random_tailscale_path();
+        assert!(gen.starts_with('/') && gen.len() == 9, "{gen}");
+
+        assert_eq!(
+            build_tailscale_funnel_args(443, 3742, ""),
+            vec!["funnel", "--bg", "--https=443", "http://127.0.0.1:3742"]
+        );
+        assert_eq!(
+            build_tailscale_funnel_args(443, 3742, "/a1b2c3d4"),
+            vec![
+                "funnel",
+                "--bg",
+                "--https=443",
+                "--set-path=/a1b2c3d4",
+                "http://127.0.0.1:3742"
+            ]
+        );
+        assert_eq!(
+            build_tailscale_funnel_off_args(443, ""),
+            vec!["funnel", "--https=443", "off"]
+        );
+        assert_eq!(
+            build_tailscale_funnel_off_args(443, "/a1b2c3d4"),
+            vec!["funnel", "--https=443", "--set-path=/a1b2c3d4", "off"]
+        );
+
+        let status = json!({
+            "Web": {
+                "reytr-pc.tailnet.ts.net:443": {
+                    "Handlers": {
+                        "/": { "Proxy": "http://127.0.0.1:3742" },
+                        "/old11111": { "Proxy": "http://127.0.0.1:3742/" },
+                        "/new22222": { "Proxy": "http://127.0.0.1:3742" },
+                        "/other": { "Proxy": "http://127.0.0.1:9999" }
+                    }
+                },
+                "reytr-pc.tailnet.ts.net:4173": {
+                    "Handlers": {
+                        "/": { "Proxy": "http://127.0.0.1:4173" }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            find_stale_tailscale_paths(&status, "reytr-pc.tailnet.ts.net.", 443, 3742, "/new22222"),
+            vec!["/".to_string(), "/old11111".to_string()]
         );
         assert_eq!(compute_tunnel_backoff_ms(1), 1000);
         assert_eq!(compute_tunnel_backoff_ms(6), 30000);

@@ -155,7 +155,7 @@ pub fn render_rotation_reminder_modal(
                     div()
                         .text_size(gpui_kit::Rems(12.5 / 16.0))
                         .text_color(p.text_2)
-                        .child("It has been over a week since your last credential rotation. Rotating your MCP auth token (and optionally your Tailscale hostname) helps keep public tunnel endpoints secure."),
+                        .child("It has been over a week since your last credential rotation. Rotating your MCP auth token (and optionally your Tailscale URL path) helps keep public tunnel endpoints secure."),
                 )
                 .when(loading, |this| {
                     this.child(form_hint("Checking instance token ages…", p))
@@ -218,7 +218,7 @@ pub fn render_rotation_reminder_modal(
                                     .border_color(p.border)
                                     .child(form_checkbox_row(
                                         "chk-rotate-ts-now",
-                                        "Rotate Tailscale Hostname — changes this PC's MagicDNS prefix to a fresh random latch-xxxxxx name",
+                                        "Rotate Tailscale URL Path — changes the Funnel path prefix (/<random>) without renaming this PC",
                                         rotate_tailscale,
                                         p,
                                         move |_, _, cx| {

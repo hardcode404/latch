@@ -504,6 +504,7 @@ pub struct InstanceView {
     pub approval_mode: String,
     pub tunnel_provider: String,
     pub tailscale_https_port: u16,
+    pub tailscale_path_prefix: String,
     pub tunnel_mode: String,
     pub fixed_public_url: String,
     pub last_public_url: String,

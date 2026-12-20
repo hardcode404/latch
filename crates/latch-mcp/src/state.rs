@@ -182,6 +182,7 @@ pub struct McpState {
     pub list_dir_max_per_folder: usize,
     pub brand_title: String,
     pub brand_icon_data_uri: String,
+    pub public_base_path: String,
     pub latch_home_dir: PathBuf,
     pub request_log_path: PathBuf,
     pub log_writes_since_check: u32,
@@ -238,6 +239,27 @@ pub fn resolve_latch_home_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
     home.join(".latch")
+}
+
+pub fn sanitize_public_base_path(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().trim_matches('/').to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let clipped: String = out.trim_matches('-').chars().take(63).collect();
+    let final_s = clipped.trim_end_matches('-');
+    if final_s.is_empty() {
+        String::new()
+    } else {
+        format!("/{final_s}")
+    }
 }
 
 pub fn default_png_data_uri() -> String {
@@ -357,6 +379,10 @@ impl McpState {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(default_png_data_uri);
+        let public_base_path = std::env::var("LATCH_PUBLIC_BASE_PATH")
+            .ok()
+            .map(|s| sanitize_public_base_path(&s))
+            .unwrap_or_default();
 
         let mut pinned_conversation_ids: Vec<String> = std::env::var("LATCH_PINNED_CONVERSATIONS")
             .ok()
@@ -448,6 +474,7 @@ impl McpState {
             list_dir_max_per_folder,
             brand_title,
             brand_icon_data_uri,
+            public_base_path,
             latch_home_dir,
             request_log_path,
             log_writes_since_check: 0,

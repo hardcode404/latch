@@ -285,6 +285,19 @@ fn compute_origin(headers: &HeaderMap) -> (String, String, String) {
     (proto, host, origin)
 }
 
+fn resolve_effective_base_path(configured: &str, host: &str) -> String {
+    if configured.is_empty() || is_local_host(host) {
+        String::new()
+    } else {
+        configured.to_string()
+    }
+}
+
+fn effective_base_path(state: &SharedState, host: &str) -> String {
+    let configured = state.lock().unwrap().public_base_path.clone();
+    resolve_effective_base_path(&configured, host)
+}
+
 fn sanitize_log_field(raw: &str, max_chars: usize) -> String {
     raw.chars()
         .filter(|c| !c.is_control())
@@ -503,13 +516,15 @@ async fn handle_http_request(
             .unwrap_or("");
         if accept.contains("text/event-stream") {
             let (proto, host, _origin) = compute_origin(&headers);
+            let base_path = effective_base_path(&state, &host);
             let session_id = generate_uuid_v4();
             let include_query_token = used_query_auth(&headers, &query);
             let token_param = match expected_token.as_deref() {
                 Some(t) if include_query_token && !t.is_empty() => format!("&token={t}"),
                 _ => String::new(),
             };
-            let endpoint_uri = format!("{proto}://{host}/mcp?sessionId={session_id}{token_param}");
+            let endpoint_uri =
+                format!("{proto}://{host}{base_path}/mcp?sessionId={session_id}{token_param}");
             let (tx, rx) = mpsc::unbounded_channel::<String>();
             let _ = tx.send(format!(": {}\n\n", " ".repeat(2048)));
             let _ = tx.send(format!("event: endpoint\ndata: {endpoint_uri}\n\n"));
@@ -593,6 +608,7 @@ async fn handle_http_request(
     // GET /openapi.json
     if method == Method::GET && path == "/openapi.json" {
         let (_, host, _) = compute_origin(&headers);
+        let base_path = effective_base_path(&state, &host);
         let relaxed = state.lock().unwrap().relaxed_tool_hints;
         let names: Vec<Value> = build_tool_definitions(relaxed)
             .into_iter()
@@ -607,7 +623,7 @@ async fn handle_http_request(
                     "description": "Full software engineering harness: execution, background jobs, git, dependency analysis, atomic undo, and filesystem.",
                     "version": LATCH_VERSION
                 },
-                "servers": [{ "url": format!("https://{host}") }],
+                "servers": [{ "url": format!("https://{host}{base_path}") }],
                 "paths": {
                     "/call": {
                         "post": {
@@ -756,7 +772,9 @@ async fn handle_http_request(
             };
             let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = payload.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let (_, _, public_origin) = compute_origin(&headers);
+            let (_, host, origin) = compute_origin(&headers);
+            let base_path = effective_base_path(&state, &host);
+            let public_origin = format!("{origin}{base_path}");
             let ctx = RequestContext {
                 session_id: "default".to_string(),
                 public_origin,
@@ -812,7 +830,9 @@ async fn handle_http_request(
                 session_id = generate_uuid_v4();
             }
 
-            let (_, _, public_origin) = compute_origin(&headers);
+            let (_, host, origin) = compute_origin(&headers);
+            let base_path = effective_base_path(&state, &host);
+            let public_origin = format!("{origin}{base_path}");
             let ctx = RequestContext {
                 session_id: if session_id.is_empty() {
                     "default".to_string()
@@ -1180,5 +1200,16 @@ mod tests {
         assert!(!sanitize_log_field("bad\r\nforged\tline", 100).contains('\n'));
         let safe_ref = sanitize_referer_for_log("https://example.com/path?token=secret#frag");
         assert_eq!(safe_ref, "https://example.com/path");
+
+        assert_eq!(crate::state::sanitize_public_base_path("/AbC-12/"), "/abc-12");
+        assert_eq!(crate::state::sanitize_public_base_path("/"), "");
+        assert_eq!(
+            resolve_effective_base_path("/a1b2c3d4", "reytr-pc.tailnet.ts.net"),
+            "/a1b2c3d4"
+        );
+        assert_eq!(
+            resolve_effective_base_path("/a1b2c3d4", "127.0.0.1:3742"),
+            ""
+        );
     }
 }

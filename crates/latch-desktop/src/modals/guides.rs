@@ -250,7 +250,7 @@ pub fn render_tailscale_guide_modal(
                                     if rotating {
                                         "Rotating…"
                                     } else {
-                                        "Rotate Hostname"
+                                        "Rotate URL Path"
                                     },
                                     None,
                                     BtnVariant::Secondary,
@@ -265,8 +265,8 @@ pub fn render_tailscale_guide_modal(
                                         let h_cb = h_rot.clone();
                                         let st_cb = st_rot.clone();
                                         CoreBridge::global(cx).clone().invoke(
-                                            "latch:rotate-tailscale-hostname",
-                                            vec![Value::String(String::new())],
+                                            "latch:rotate-tailscale-path",
+                                            vec![json!({})],
                                             cx,
                                             move |outcome, cx| {
                                                 h_cb.update(cx, |m, cx| {
@@ -276,7 +276,7 @@ pub fn render_tailscale_guide_modal(
                                                 st_cb.update(cx, |s, cx| {
                                                     if outcome.response.ok {
                                                         s.push_toast(
-                                                            "Tailscale hostname rotated",
+                                                            "Tailscale URL path rotated",
                                                             ToastKind::Success,
                                                             cx,
                                                         );

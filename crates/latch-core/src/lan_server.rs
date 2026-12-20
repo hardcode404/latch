@@ -464,6 +464,10 @@ fn build_lan_router(handle: LanControlHandle) -> Router {
             post(api_inst_close_browser),
         )
         .route(
+            "/api/instances/{id}/tailscale/rotate-path",
+            post(api_inst_rotate_tailscale_path),
+        )
+        .route(
             "/api/instances/{id}/approvals/{approval_id}",
             post(api_inst_answer_approval),
         )
@@ -1026,6 +1030,29 @@ async fn api_inst_close_browser(
     json_resp(StatusCode::OK, json!({ "ok": ok }))
 }
 
+async fn api_inst_rotate_tailscale_path(
+    State(h): State<LanControlHandle>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body_bytes: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = require_instance_post(&h, &headers, &id) {
+        return resp;
+    }
+    let body = match parse_json_body(&body_bytes) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+    let res = h.inner.instances.rotate_tailscale_path(Some(&id), path).await;
+    let status = if res.get("ok").and_then(Value::as_bool) == Some(true) {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    json_resp(status, res)
+}
+
 async fn api_inst_answer_approval(
     State(h): State<LanControlHandle>,
     AxumPath((id, approval_id)): AxumPath<(String, String)>,
@@ -1443,6 +1470,35 @@ mod tests {
             port,
             "POST",
             "/api/instances/missing/browser/close",
+            &[("Cookie", &cookie_pair), ("Content-Type", "application/json")],
+            "{}",
+        )
+        .await;
+        assert_eq!(st, 404);
+
+        // 6c. Tailscale rotate-path route is auth-, CSRF-, and instance-guarded
+        let (st, _, _) = raw_http(
+            port,
+            "POST",
+            "/api/instances/missing/tailscale/rotate-path",
+            &[("Content-Type", "application/json")],
+            "{}",
+        )
+        .await;
+        assert_eq!(st, 401);
+        let (st, _, _) = raw_http(
+            port,
+            "POST",
+            "/api/instances/missing/tailscale/rotate-path",
+            &[("Cookie", &cookie_pair), ("Content-Type", "text/plain")],
+            "{}",
+        )
+        .await;
+        assert_eq!(st, 415);
+        let (st, _, _) = raw_http(
+            port,
+            "POST",
+            "/api/instances/missing/tailscale/rotate-path",
             &[("Cookie", &cookie_pair), ("Content-Type", "application/json")],
             "{}",
         )

@@ -4703,6 +4703,10 @@ pub fn handle_control_message(state: &SharedState, msg: &Value) {
                 st.brand_icon_data_uri = bi.to_string();
             }
         }
+        "update-public-base-path" => {
+            let raw = msg.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            st.public_base_path = crate::state::sanitize_public_base_path(raw);
+        }
         "update-context-settings" => {
             let mut patch = msg.clone();
             if let Some(obj) = patch.as_object_mut() {
