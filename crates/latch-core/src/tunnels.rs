@@ -239,6 +239,58 @@ pub fn find_stale_tailscale_paths(
     stale
 }
 
+pub fn find_tailscale_funnel_ports_for_host(status: &Value, dns_name: &str) -> Vec<u16> {
+    let clean_dns = dns_name.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean_dns.is_empty() {
+        return Vec::new();
+    }
+    let Some(allow) = status.get("AllowFunnel").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let prefix = format!("{clean_dns}:");
+    let mut ports: Vec<u16> = allow
+        .iter()
+        .filter_map(|(k, v)| {
+            if v.as_bool() != Some(true) {
+                return None;
+            }
+            let lower = k.to_ascii_lowercase();
+            let port_str = lower.strip_prefix(&prefix)?;
+            let port = port_str.parse::<u16>().ok()?;
+            if port > 0 {
+                Some(port)
+            } else {
+                None
+            }
+        })
+        .collect();
+    ports.sort();
+    ports.dedup();
+    ports
+}
+
+pub fn find_stale_tailscale_hostnames(status: &Value, current_dns: &str) -> Vec<String> {
+    let clean_current = current_dns.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean_current.is_empty() {
+        return Vec::new();
+    }
+    let mut hosts: Vec<String> = Vec::new();
+    for section in ["Web", "AllowFunnel"] {
+        if let Some(obj) = status.get(section).and_then(Value::as_object) {
+            for key in obj.keys() {
+                if let Some((host, _)) = key.rsplit_once(':') {
+                    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+                    if !h.is_empty() && h != clean_current && !hosts.contains(&h) {
+                        hosts.push(h);
+                    }
+                }
+            }
+        }
+    }
+    hosts.sort();
+    hosts
+}
+
 pub async fn cleanup_stale_tailscale_funnel_paths(
     bin: &Path,
     dns_name: &str,
@@ -537,6 +589,29 @@ pub async fn rotate_tailscale_hostname(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+
+    // Turn off Funnel on the previous hostname before renaming so stale
+    // AllowFunnel / Web entries do not accumulate in tailscale serve status.
+    if !prev_dns.is_empty() {
+        if let Ok((true, _, stdout, _)) = exec_cmd_output(
+            &bin,
+            &[
+                "funnel".to_string(),
+                "status".to_string(),
+                "--json".to_string(),
+            ],
+            Duration::from_secs(8),
+        )
+        .await
+        {
+            if let Ok(funnel_status) = serde_json::from_str::<Value>(&stdout) {
+                for port in find_tailscale_funnel_ports_for_host(&funnel_status, &prev_dns) {
+                    let args = build_tailscale_funnel_off_args(port, "");
+                    let _ = exec_cmd_output(&bin, &args, Duration::from_secs(8)).await;
+                }
+            }
+        }
+    }
 
     let next_host = if !requested_hostname.trim().is_empty() {
         sanitize_tailscale_hostname(requested_hostname)
@@ -1138,6 +1213,168 @@ pub fn spawn_cloudflare_tunnel(
     }
 }
 
+fn is_tailscale_cgnat_or_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    // Tailscale CGNAT range 100.64.0.0/10
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    is_cgnat || ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+}
+
+pub fn parse_doh_a_records(json_text: &str) -> Vec<std::net::Ipv4Addr> {
+    let Ok(val) = serde_json::from_str::<Value>(json_text) else {
+        return Vec::new();
+    };
+    let Some(answers) = val.get("Answer").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut ips = Vec::new();
+    for ans in answers {
+        if ans.get("type").and_then(Value::as_u64) != Some(1) {
+            continue;
+        }
+        let Some(data) = ans.get("data").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Ok(ip) = data.trim().parse::<std::net::Ipv4Addr>() {
+            if !is_tailscale_cgnat_or_private_ipv4(ip) && !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
+    ips
+}
+
+async fn resolve_public_ipv4_doh(domain: &str) -> Vec<std::net::Ipv4Addr> {
+    let clean = domain.trim().trim_end_matches('.');
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return Vec::new();
+    };
+    let providers = [
+        (
+            format!("https://dns.google/resolve?name={clean}&type=A"),
+            None,
+        ),
+        (
+            format!("https://cloudflare-dns.com/dns-query?name={clean}&type=A"),
+            Some("application/dns-json"),
+        ),
+    ];
+    for (url, accept) in providers {
+        let mut req = client.get(&url);
+        if let Some(a) = accept {
+            req = req.header("Accept", a);
+        }
+        if let Ok(resp) = req.send().await {
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text().await {
+                    let ips = parse_doh_a_records(&text);
+                    if !ips.is_empty() {
+                        return ips;
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[derive(Debug, Clone)]
+enum FunnelPublicProbeOutcome {
+    Unavailable,
+    AuthRejected(u16),
+    AllOk {
+        total: usize,
+    },
+    Partial {
+        ok: usize,
+        total: usize,
+        failed_ips: Vec<String>,
+    },
+    AllFailed {
+        total: usize,
+        detail: String,
+    },
+}
+
+async fn probe_tailscale_funnel_public(
+    dns_name: &str,
+    https_port: u16,
+    path_prefix: &str,
+    auth_token: &str,
+) -> FunnelPublicProbeOutcome {
+    let clean_dns = dns_name.trim().trim_end_matches('.');
+    if clean_dns.is_empty() {
+        return FunnelPublicProbeOutcome::Unavailable;
+    }
+    let port = if https_port == 0 { 443 } else { https_port };
+    let ips = resolve_public_ipv4_doh(clean_dns).await;
+    if ips.is_empty() {
+        return FunnelPublicProbeOutcome::Unavailable;
+    }
+    let base = build_tailscale_public_url_with_path(clean_dns, port, path_prefix);
+    let url = format!("{base}/mcp");
+    let mut ok_count = 0usize;
+    let mut failed_ips = Vec::new();
+    let mut last_err = String::new();
+    let tested = ips.into_iter().take(4).collect::<Vec<_>>();
+    let total = tested.len();
+
+    for ip in tested {
+        let socket_addr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(ip, port));
+        let Ok(client) = reqwest::Client::builder()
+            .resolve(clean_dns, socket_addr)
+            .timeout(Duration::from_secs(7))
+            .build()
+        else {
+            failed_ips.push(ip.to_string());
+            last_err = "HTTP client build failed".to_string();
+            continue;
+        };
+        let mut req = client.get(&url).header("X-Bridge-Health-Probe", "1");
+        if !auth_token.is_empty() {
+            req = req.header("Authorization", format!("Bearer {auth_token}"));
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if (200..300).contains(&code) {
+                    ok_count += 1;
+                } else if code == 401 || code == 403 {
+                    return FunnelPublicProbeOutcome::AuthRejected(code);
+                } else {
+                    failed_ips.push(ip.to_string());
+                    last_err = format!("{ip}: HTTP {code}");
+                }
+            }
+            Err(err) => {
+                failed_ips.push(ip.to_string());
+                last_err = format!("{ip}: {err}");
+            }
+        }
+    }
+
+    if ok_count == total {
+        FunnelPublicProbeOutcome::AllOk { total }
+    } else if ok_count > 0 {
+        FunnelPublicProbeOutcome::Partial {
+            ok: ok_count,
+            total,
+            failed_ips,
+        }
+    } else {
+        FunnelPublicProbeOutcome::AllFailed {
+            total,
+            detail: last_err,
+        }
+    }
+}
+
 pub fn spawn_tailscale_tunnel(
     rt_handle: &tokio::runtime::Handle,
     tailscale_path_setting: Option<String>,
@@ -1145,6 +1382,7 @@ pub fn spawn_tailscale_tunnel(
     https_port: u16,
     path_prefix: String,
     health_interval_sec: Arc<AtomicU32>,
+    auth_token_fn: Arc<dyn Fn() -> String + Send + Sync>,
     cb: TunnelCallback,
 ) -> ActiveTunnel {
     let stopped = Arc::new(AtomicBool::new(false));
@@ -1248,13 +1486,41 @@ pub fn spawn_tailscale_tunnel(
                     url: active_url.clone(),
                 });
 
-                // Periodic health check driven by Settings.tunnelHealthIntervalSec (0 = paused)
+                if let Ok((true, _, st_out, _)) = exec_cmd_output(
+                    &bin,
+                    &[
+                        "funnel".to_string(),
+                        "status".to_string(),
+                        "--json".to_string(),
+                    ],
+                    Duration::from_secs(8),
+                )
+                .await
+                {
+                    if let Ok(st_json) = serde_json::from_str::<Value>(&st_out) {
+                        let stale_hosts = find_stale_tailscale_hostnames(&st_json, &dns_name);
+                        if !stale_hosts.is_empty() {
+                            cb(TunnelCallbackEvent::Log {
+                                level: "warn".to_string(),
+                                message: format!(
+                                    "Stale Tailscale Funnel entries found for old hostname(s): {} — run `tailscale serve reset` if you want to clear them.",
+                                    stale_hosts.join(", ")
+                                ),
+                            });
+                        }
+                    }
+                }
+
+                // Periodic local + public DoH Funnel health check driven by Settings.tunnelHealthIntervalSec (0 = paused)
+                let mut consecutive_public_failures: u32 = 0;
+                let mut last_partial_warn_key = String::new();
                 while wait_health_interval(&stopped_task, None, &health_interval_sec, None).await {
                     let st = get_tailscale_status(tailscale_path_setting.as_deref()).await;
                     if stopped_task.load(Ordering::SeqCst) {
                         break;
                     }
                     if st.get("ok").and_then(Value::as_bool) != Some(true) {
+                        consecutive_public_failures = 0;
                         let err = st
                             .get("error")
                             .and_then(Value::as_str)
@@ -1266,19 +1532,202 @@ pub fn spawn_tailscale_tunnel(
                             error: Some(err),
                             action_url: None,
                         });
-                    } else if let Some(dns) = st.get("dnsName").and_then(Value::as_str) {
-                        let latest =
-                            build_tailscale_public_url_with_path(dns, effective_port, &clean_path);
-                        if !latest.is_empty() && latest != active_url {
-                            active_url = latest.clone();
-                            cb(TunnelCallbackEvent::Ready { url: latest });
+                        continue;
+                    }
+
+                    let current_dns = st
+                        .get("dnsName")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&dns_name)
+                        .to_string();
+                    let latest = build_tailscale_public_url_with_path(
+                        &current_dns,
+                        effective_port,
+                        &clean_path,
+                    );
+                    if !latest.is_empty() && latest != active_url {
+                        active_url = latest.clone();
+                        cb(TunnelCallbackEvent::Ready { url: latest });
+                    }
+
+                    let auth_tok = auth_token_fn();
+                    match probe_tailscale_funnel_public(
+                        &current_dns,
+                        effective_port,
+                        &clean_path,
+                        &auth_tok,
+                    )
+                    .await
+                    {
+                        FunnelPublicProbeOutcome::AllOk { total } => {
+                            if consecutive_public_failures > 0 || !last_partial_warn_key.is_empty()
+                            {
+                                cb(TunnelCallbackEvent::Log {
+                                    level: "info".to_string(),
+                                    message: format!(
+                                        "Tailscale Funnel public ingress recovered ({total}/{total} IPs reachable)."
+                                    ),
+                                });
+                            }
+                            consecutive_public_failures = 0;
+                            last_partial_warn_key.clear();
+                            cb(TunnelCallbackEvent::State {
+                                status: "online".to_string(),
+                                url: Some(active_url.clone()),
+                                error: Some(String::new()),
+                                action_url: None,
+                            });
                         }
-                        cb(TunnelCallbackEvent::State {
-                            status: "online".to_string(),
-                            url: Some(active_url.clone()),
-                            error: Some(String::new()),
-                            action_url: None,
-                        });
+                        FunnelPublicProbeOutcome::Unavailable => {
+                            cb(TunnelCallbackEvent::State {
+                                status: "online".to_string(),
+                                url: Some(active_url.clone()),
+                                error: Some(String::new()),
+                                action_url: None,
+                            });
+                        }
+                        FunnelPublicProbeOutcome::AuthRejected(code) => {
+                            consecutive_public_failures = 0;
+                            cb(TunnelCallbackEvent::Log {
+                                level: "warn".to_string(),
+                                message: format!(
+                                    "Tailscale Funnel health probe got HTTP {code}; check auth token."
+                                ),
+                            });
+                        }
+                        FunnelPublicProbeOutcome::Partial {
+                            ok,
+                            total,
+                            failed_ips,
+                        } => {
+                            consecutive_public_failures = 0;
+                            let key = failed_ips.join(",");
+                            if key != last_partial_warn_key {
+                                last_partial_warn_key = key.clone();
+                                cb(TunnelCallbackEvent::Log {
+                                    level: "warn".to_string(),
+                                    message: format!(
+                                        "Tailscale Funnel partially degraded ({ok}/{total} public IPs reachable; failing: {key})."
+                                    ),
+                                });
+                            }
+                            cb(TunnelCallbackEvent::State {
+                                status: "online".to_string(),
+                                url: Some(active_url.clone()),
+                                error: Some(format!(
+                                    "Funnel degraded ({ok}/{total} IPs reachable; failing: {key})"
+                                )),
+                                action_url: None,
+                            });
+                        }
+                        FunnelPublicProbeOutcome::AllFailed { total, detail } => {
+                            let local_url = format!("http://127.0.0.1:{local_port}/mcp");
+                            let local_client = reqwest::Client::builder()
+                                .timeout(Duration::from_secs(5))
+                                .build()
+                                .unwrap_or_default();
+                            match probe_tunnel_status_url(
+                                &local_client,
+                                &auth_tok,
+                                &local_url,
+                                Duration::from_secs(5),
+                            )
+                            .await
+                            {
+                                HealthProbeOutcome::Ok => {
+                                    consecutive_public_failures =
+                                        consecutive_public_failures.saturating_add(1);
+                                    if consecutive_public_failures < 2 {
+                                        cb(TunnelCallbackEvent::Log {
+                                            level: "warn".to_string(),
+                                            message: format!(
+                                                "Public Tailscale Funnel probe failed (0/{total} IPs reachable; {detail}); confirming shortly..."
+                                            ),
+                                        });
+                                    } else {
+                                        consecutive_public_failures = 0;
+                                        cb(TunnelCallbackEvent::Log {
+                                            level: "warn".to_string(),
+                                            message: format!(
+                                                "Public Tailscale Funnel unreachable ({detail}); re-applying Funnel configuration..."
+                                            ),
+                                        });
+                                        cb(TunnelCallbackEvent::State {
+                                            status: "reconnecting".to_string(),
+                                            url: None,
+                                            error: Some(format!(
+                                                "Public Funnel unreachable ({detail})"
+                                            )),
+                                            action_url: None,
+                                        });
+                                        let off_args = build_tailscale_funnel_off_args(
+                                            effective_port,
+                                            &clean_path,
+                                        );
+                                        let _ = exec_cmd_output(
+                                            &bin,
+                                            &off_args,
+                                            Duration::from_secs(8),
+                                        )
+                                        .await;
+                                        let on_args = build_tailscale_funnel_args(
+                                            effective_port,
+                                            local_port,
+                                            &clean_path,
+                                        );
+                                        match exec_cmd_output(
+                                            &bin,
+                                            &on_args,
+                                            Duration::from_secs(25),
+                                        )
+                                        .await
+                                        {
+                                            Ok((true, _, _, _)) => {
+                                                cb(TunnelCallbackEvent::Log {
+                                                    level: "info".to_string(),
+                                                    message: "Tailscale Funnel re-applied successfully."
+                                                        .to_string(),
+                                                });
+                                                cb(TunnelCallbackEvent::State {
+                                                    status: "online".to_string(),
+                                                    url: Some(active_url.clone()),
+                                                    error: Some(String::new()),
+                                                    action_url: None,
+                                                });
+                                            }
+                                            Ok((false, code, _, stderr)) => {
+                                                cb(TunnelCallbackEvent::Log {
+                                                    level: "error".to_string(),
+                                                    message: format!(
+                                                        "Tailscale Funnel re-apply failed (exit {code}): {}",
+                                                        stderr.trim()
+                                                    ),
+                                                });
+                                            }
+                                            Err(e) => {
+                                                cb(TunnelCallbackEvent::Log {
+                                                    level: "error".to_string(),
+                                                    message: format!(
+                                                        "Tailscale Funnel re-apply error: {e}"
+                                                    ),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                HealthProbeOutcome::AuthRejected(_) => {}
+                                HealthProbeOutcome::Failed(local_err) => {
+                                    consecutive_public_failures = 0;
+                                    cb(TunnelCallbackEvent::Log {
+                                        level: "info".to_string(),
+                                        message: format!(
+                                            "Tailscale Funnel health probe skipped: local MCP server not responding ({local_err})."
+                                        ),
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1445,5 +1894,55 @@ mod tests {
         );
         assert_eq!(compute_tunnel_backoff_ms(1), 1000);
         assert_eq!(compute_tunnel_backoff_ms(6), 30000);
+    }
+
+    #[test]
+    fn parses_doh_a_records_and_filters_tailscale_ips() {
+        let sample = json!({
+            "Status": 0,
+            "Answer": [
+                { "name": "latch-74b1e3.tailf7ebe6.ts.net.", "type": 1, "data": "103.84.155.217" },
+                { "name": "latch-74b1e3.tailf7ebe6.ts.net.", "type": 1, "data": "100.74.104.18" },
+                { "name": "latch-74b1e3.tailf7ebe6.ts.net.", "type": 1, "data": "103.84.155.153" },
+                { "name": "latch-74b1e3.tailf7ebe6.ts.net.", "type": 5, "data": "cname.example.com." }
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            parse_doh_a_records(&sample),
+            vec![
+                std::net::Ipv4Addr::new(103, 84, 155, 217),
+                std::net::Ipv4Addr::new(103, 84, 155, 153),
+            ]
+        );
+    }
+
+    #[test]
+    fn finds_stale_tailscale_hostnames_and_host_funnel_ports() {
+        let status = json!({
+            "Web": {
+                "latch-74b1e3.tailf7ebe6.ts.net:443": { "Handlers": {} },
+                "reytr-pc.tailf7ebe6.ts.net:4173": { "Handlers": {} },
+                "vb-b058d0.tailf7ebe6.ts.net:443": { "Handlers": {} }
+            },
+            "AllowFunnel": {
+                "latch-74b1e3.tailf7ebe6.ts.net:443": true,
+                "reytr-pc.tailf7ebe6.ts.net:443": true,
+                "reytr-pc.tailf7ebe6.ts.net:8443": true,
+                "vb-3dfea3.tailf7ebe6.ts.net:443": false
+            }
+        });
+        assert_eq!(
+            find_tailscale_funnel_ports_for_host(&status, "reytr-pc.tailf7ebe6.ts.net."),
+            vec![443, 8443]
+        );
+        assert_eq!(
+            find_stale_tailscale_hostnames(&status, "latch-74b1e3.tailf7ebe6.ts.net."),
+            vec![
+                "reytr-pc.tailf7ebe6.ts.net".to_string(),
+                "vb-3dfea3.tailf7ebe6.ts.net".to_string(),
+                "vb-b058d0.tailf7ebe6.ts.net".to_string(),
+            ]
+        );
     }
 }

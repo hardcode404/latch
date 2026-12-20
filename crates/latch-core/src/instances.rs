@@ -1017,6 +1017,18 @@ impl InstanceManager {
             }
         });
 
+        let mgr_token = self.clone();
+        let id_token = id.to_string();
+        let auth_token_fn: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || {
+            mgr_token
+                .inner
+                .state
+                .lock()
+                .ok()
+                .and_then(|st| st.instances.get(&id_token).map(|i| i.config.auth_token.clone()))
+                .unwrap_or_default()
+        });
+
         if cfg.tunnel_provider == "tailscale" {
             let ts_path_opt = if tailscale_path.trim().is_empty() {
                 None
@@ -1030,6 +1042,7 @@ impl InstanceManager {
                 cfg.tailscale_https_port,
                 cfg.tailscale_path_prefix.clone(),
                 Arc::clone(&self.inner.tunnel_health_interval_sec),
+                Arc::clone(&auth_token_fn),
                 callback,
             );
             if let Ok(mut st) = self.inner.state.lock() {
@@ -1044,17 +1057,6 @@ impl InstanceManager {
         let mgr_status = self.clone();
         let on_status = Arc::new(move |msg: String| {
             mgr_status.emit(CoreEvent::GlobalStatus(msg));
-        });
-        let mgr_token = self.clone();
-        let id_token = id.to_string();
-        let auth_token_fn: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || {
-            mgr_token
-                .inner
-                .state
-                .lock()
-                .ok()
-                .and_then(|st| st.instances.get(&id_token).map(|i| i.config.auth_token.clone()))
-                .unwrap_or_default()
         });
         match ensure_cloudflared_binary(&self.inner.cloudflared_bin_dir, Some(on_status)).await {
             Ok(bin) => {
